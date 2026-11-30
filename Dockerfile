@@ -7,7 +7,7 @@
 # organisation-owned credential. Both stages pin multi-architecture index
 # digests for reproducibility on amd64 and arm64; base updates require a
 # reviewed digest bump and scanner policy reassessment.
-FROM dhi.io/python:3.14-alpine-dev@sha256:ee05e528039dac5da30a16e914dfe66a660e6966c115b413ae24f8f17d40009f AS builder
+FROM dhi.io/python:3.14-alpine-dev@sha256:43fdaf4ee855c4875aa0debd40e01289ed4d832b670c9c9740fdcaef983e36f6 AS builder
 
 # Install uv for fast, reproducible dependency resolution
 COPY --from=docker.io/astral/uv:0.13.8@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /usr/local/bin/uv
@@ -41,7 +41,7 @@ RUN mkdir -p /data/results /data/logs /data/sessions && \
 # ─── Runtime stage ────────────────────────────────────────────────────────────
 # Distroless DHI runtime variant: no shell, defaults to non-root UID/GID 65532.
 # Pinned to an exact digest for the same reasons as the builder stage above.
-FROM dhi.io/python:3.14-alpine@sha256:74d0713d667db05590e77587097a004b0f97a27bab0549d05396384a113b0e03 AS runtime
+FROM dhi.io/python:3.14-alpine@sha256:50131f6dfc073ca888f8f4a0cf859be3ac3334a0cd11957caf8be451beba56a2 AS runtime
 
 WORKDIR /app
 
