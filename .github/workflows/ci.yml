@@ -83,7 +83,7 @@ jobs:
           is_hardened=false
           # Candidate publication requires the hardened image contract.
           # PR builds never publish, including feature branches targeting main.
-          if python3 -m scripts.validate_docker_base --candidate-dhi --dockerfile Dockerfile \
+          if python3 -m scripts.validate_docker_base --dockerfile Dockerfile \
             && grep -q '^USER 65532:65532$' Dockerfile \
             && [[ -f docker/entrypoint.py ]]; then
               is_hardened=true
@@ -216,9 +216,9 @@ jobs:
       - name: Install release-tooling dependencies
         run: uv sync --frozen --no-install-project
 
-      - name: Verify the pinned DHI image families
+      - name: Verify the Dockerfile runtime base
         if: needs.plan.outputs.is_hardened == 'true'
-        run: uv run python -m scripts.validate_docker_base --candidate-dhi --dockerfile Dockerfile
+        run: uv run python -m scripts.validate_docker_base --dockerfile Dockerfile
 
       - name: Resolve runtime base for the Scout impact report
         id: runtime_base
@@ -226,7 +226,7 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          runtime_base="$(uv run python -m scripts.validate_docker_base --candidate-dhi --print-runtime-base --dockerfile Dockerfile)"
+          runtime_base="$(uv run python -m scripts.validate_docker_base --print-runtime-base --dockerfile Dockerfile)"
           echo "ref=$runtime_base" >> "$GITHUB_OUTPUT"
 
       - name: Resolve image version
@@ -464,7 +464,7 @@ jobs:
           set -euo pipefail
           args=()
           if [[ "$IS_HARDENED" == "true" ]]; then
-            uv run python -m scripts.validate_docker_base --candidate-dhi --dockerfile Dockerfile
+            uv run python -m scripts.validate_docker_base --dockerfile Dockerfile
             args+=(--require-revision-label)
           fi
           uv run python -m scripts.verify_build_evidence \

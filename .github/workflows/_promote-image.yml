@@ -309,7 +309,7 @@ jobs:
             exit 1
           fi
           git show "$INPUT_SOURCE_SHA:Dockerfile" \
-            | uv run python -m scripts.validate_docker_base --candidate-dhi --stdin
+            | uv run python -m scripts.validate_docker_base --stdin
           if [[ -n "$INPUT_TAG" ]]; then
             tag_refs="$(git ls-remote --tags origin "refs/tags/$INPUT_TAG" "refs/tags/$INPUT_TAG^{}")"
             tag_target_sha="$(
@@ -418,7 +418,7 @@ jobs:
               --allow-legacy \
               > "artifacts/publication-evidence-$slug.json"
             if [[ "$(jq -r '.format' "artifacts/publication-evidence-$slug.json")" == "oci" ]]; then
-              git show "$INPUT_SOURCE_SHA:Dockerfile" | uv run python -m scripts.validate_docker_base --candidate-dhi --stdin
+              git show "$INPUT_SOURCE_SHA:Dockerfile" | uv run python -m scripts.validate_docker_base --stdin
               expected="$(jq -r --arg platform "$platform" '.platform_digests[$platform]' artifacts/manifest/promotion-manifest.json)"
               uv run python -m scripts.verify_build_evidence \
                 --archive "artifacts/candidate-$slug/image-$slug.tar" \
