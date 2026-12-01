@@ -43,11 +43,13 @@ or design choice has been implemented.
 - Docker for container builds; authenticate with `docker login dhi.io` before
   pulling the Docker Hardened Image bases
 
-Docker builds use digest-pinned Alpine Docker Hardened Images for amd64 and
-arm64. The builder installs locked binary wheels for musl (musllinux), without
-source builds. The distroless runtime ships without pip and runs as UID/GID
-`65532`; per-platform CI smoke tests verify these properties and record the
-OpenSSL package versions.
+Docker builds currently use digest-pinned Alpine Docker Hardened Images for
+amd64 and arm64, but CI accepts any base image that builds and passes its
+checks; see [CI/CD strategy §11](CICD_STRATEGY.md#11-docker-hardened-images)
+before changing it. The builder installs locked binary wheels, without source
+builds. The runtime ships without a shell or pip and runs as UID/GID `65532`;
+per-platform CI smoke tests verify these properties, check that the native
+wheels load on the runtime's libc, and log the Python OpenSSL version.
 
 ## Getting started
 

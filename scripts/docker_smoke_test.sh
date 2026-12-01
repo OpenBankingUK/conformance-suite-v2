@@ -5,7 +5,10 @@
 # profile: non-root UID/GID 65532, no shell, immutable root filesystem,
 # health/home endpoints, secret-key persistence across restart, writable
 # sessions/results/logs under a named volume, a read-only-but-readable
-# /certs mount, and a working CMD override for the existing CLI.
+# /certs mount, and a working CMD override for the existing CLI. The checks
+# are distribution-neutral so the base image can change: they assert behaviour
+# (starts, serves, runs non-root, has no pip, loads the locked native wheels),
+# never OS identifiers or package names.
 #
 # Usage: scripts/docker_smoke_test.sh <image-ref>
 #   image-ref: a pullable image reference, e.g.
@@ -44,49 +47,44 @@ if docker run --rm --entrypoint /bin/sh "$IMAGE_REF" -c true >/dev/null 2>&1; th
   fail "expected no shell in the runtime image, but /bin/sh executed successfully"
 fi
 
-echo "==> Checking runtime libc, binary wheels, pip absence, and OpenSSL inventory"
+echo "==> Checking pip absence and that the locked native wheels load on the runtime libc"
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --entrypoint python3 "$IMAGE_REF" -c "
 import importlib.metadata
 import importlib.util
-import os
 import platform
+import shutil
 import ssl
-from pathlib import Path
+import subprocess
+import sys
 
-release = platform.freedesktop_os_release()
-packages = {}
-if release['ID'] == 'alpine':
-    assert list(Path('/lib').glob('ld-musl-*.so.1')), 'expected musl'
-    wheel_tag = 'musllinux'
-    system_packages = Path('/usr/lib/python3.14/site-packages')
-    for record in Path('/lib/apk/db/installed').read_text().split('\n\n'):
-        fields = dict(line.split(':', 1) for line in record.splitlines() if ':' in line)
-        if fields.get('P') in ('openssl', 'libssl3', 'libcrypto3'):
-            packages[fields['P']] = fields['V']
-    assert {'openssl', 'libssl3', 'libcrypto3'} <= packages.keys(), 'OpenSSL inventory missing'
-else:
-    assert release['ID'] == 'debian' and release['VERSION_ID'] == '13', 'expected Debian 13 or Alpine'
-    assert os.confstr('CS_GNU_LIBC_VERSION').startswith('glibc '), 'expected glibc'
-    wheel_tag = 'manylinux'
-    system_packages = Path('/usr/lib/python3/dist-packages')
-    for record in Path('/var/lib/dpkg/status').read_text().split('\n\n'):
-        fields = dict(line.split(': ', 1) for line in record.splitlines() if ': ' in line and not line.startswith(' '))
-        if fields.get('Package') in ('openssl', 'libssl3t64', 'openssl-provider-legacy'):
-            assert fields.get('Status') == 'install ok installed', fields
-            packages[fields['Package']] = fields['Version']
-    assert 'openssl' in packages and 'libssl3t64' in packages, 'OpenSSL inventory missing'
-assert not list(system_packages.glob('pip*')), 'system pip remains'
-assert not list(Path('/usr/bin').glob('pip*')), 'pip executable remains'
+# pip must be absent from the whole runtime, not only the application venv.
 assert importlib.util.find_spec('pip') is None, 'pip is importable'
+base_python = getattr(sys, '_base_executable', sys.executable)
+probe = subprocess.run([base_python, '-I', '-c', 'import pip'], capture_output=True)
+assert probe.returncode != 0, 'pip is importable from the base interpreter'
+assert shutil.which('pip') is None and shutil.which('pip3') is None, 'pip executable remains'
+
+# Importing the extension modules proves the locked binary wheels match this libc.
+import _cffi_backend
+import httptools
+import uvloop
+import watchfiles
+from cryptography.hazmat.primitives import hashes
+
+digest = hashes.Hash(hashes.SHA256())
+digest.update(b'smoke')
+assert len(digest.finalize()) == 32, 'cryptography hashing failed'
+
 for name in ('cffi', 'cryptography', 'httptools', 'uvloop', 'watchfiles'):
-    wheel = importlib.metadata.distribution(name).read_text('WHEEL')
-    assert wheel is not None and wheel_tag in wheel, f'{name}: expected {wheel_tag} wheel'
-    assert not ('manylinux' in wheel and 'musllinux' in wheel), f'{name}: conflicting wheel tags'
-    print(name, wheel.strip(), sep='\n')
-print('OpenSSL packages:', packages)
+    print(name, importlib.metadata.version(name))
+print('Python:', sys.version.split()[0])
 print('Python SSL:', ssl.OPENSSL_VERSION)
-" || fail "Runtime, wheel, pip, or OpenSSL inventory check failed"
+try:
+    print('OS:', platform.freedesktop_os_release().get('PRETTY_NAME', 'unknown'))
+except OSError:
+    print('OS: unknown')
+" || fail "Runtime pip-absence or native-wheel check failed"
 
 echo "==> Creating persistent volume and starting the container under the hardened profile"
 docker volume create "$VOLUME_NAME" >/dev/null

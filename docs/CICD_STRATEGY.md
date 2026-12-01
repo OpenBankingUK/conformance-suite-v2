@@ -212,11 +212,13 @@ publication. The trusted `workflow_run` publisher verifies a successful
 same-repository push CI run, its exact workflow identity, source SHA/branch and
 candidate artifacts. It executes only release tooling from `main`, never
 candidate code with publishing credentials. Archive checksums, BuildKit
-provenance/SBOM identity, DHI family/digest syntax and release metadata are
-still validated; these are integrity checks, not vulnerability assessments.
+provenance/SBOM identity and release metadata are still validated; these are
+integrity checks, not vulnerability assessments. The base image's registry, tag,
+digest and distribution are deliberately not validated (see
+[Section 11](#11-docker-hardened-images)).
 
-Keep the hardened DHI runtime, locked binary-wheel installation, non-root
-UID/GID `65532`, and per-platform smoke tests. Dependabot still
+Keep the hardened runtime profile (non-root UID/GID `65532`, no shell, no pip),
+locked binary-wheel installation, and per-platform smoke tests. Dependabot still
 proposes dependency and DHI digest updates. Ordinary PR reviews, GitHub secret
 scanning/push protection and Code Owners remain in force.
 
@@ -309,12 +311,12 @@ there. Without the read-only registry credentials, Dependabot image builds
 fail closed. `.github/dependabot.yml` updates `uv.lock`, Dockerfile base-image
 digests and GitHub Actions on the default branch, main. Its single Docker
 entry groups the `dhi.io/python` builder and runtime references so Dependabot
-proposes the pair together for review each day. A DHI candidate update is admitted only for
-a matching pair of digest-pinned DHI Python 3.14 builder/runtime images:
-both Debian 13 or both Alpine. No advance
-allowlist update or security-risk approval is required for new candidate
-digests. The validator's historical reference API remains separate from this
-candidate build contract.
+proposes the pair together for review each day. CI does not allow-list the base
+image: a Dockerfile change is accepted when the image builds, passes the smoke
+tests and passes the other PR checks, whatever its registry, tag, digest or
+distribution. No advance allowlist update or security-risk approval is required
+for new base images or digests; see [Section 11](#11-docker-hardened-images) for
+what to keep when changing the base image.
 
 There are currently no repository-level variables required by CI: the
 supported pytest suite is fully offline and does not target a live model bank
@@ -755,9 +757,19 @@ Before a new team member can contribute, the following must be completed by a re
 
 ## 11. Docker Hardened Images
 
-The project uses **Docker Hardened Images (DHI)** as the base image. DHI has no impact on the GitHub Actions pipeline.
+The project currently uses **Docker Hardened Images (DHI)** as its base image, but the pipeline does not require them. CI treats the last `FROM` instruction in the Dockerfile as the runtime base and never checks its registry, tag, digest or distribution.
 
 The Dockerfile must use a multi-stage build: all package installation and build steps happen in a build stage; the final runtime stage is minimal with no shell or package manager. The application runs as a non-root user (UID 65532) and must bind to port 1025 or above.
+
+### Changing the base image
+
+Edit the `FROM` lines in the `Dockerfile`; a Dependabot digest bump is the same kind of change. The new base is accepted when the image builds, both per-platform smoke tests pass, and the Snyk and CodeQL checks and review pass. No script or allowlist change is needed. When choosing a base:
+
+- **Runtime contract:** the final stage must stay `USER 65532:65532` and keep the `docker/entrypoint.py` ENTRYPOINT/CMD. The smoke test runs the image with a read-only root filesystem and requires no shell and no pip. It asserts behaviour, never OS names or package names.
+- **Same libc:** the builder and runtime must share a libc. `uv sync --frozen --no-dev --no-install-project --no-build` installs locked binary wheels only, and the smoke test imports the native ones (such as `cryptography` and `uvloop`) in the runtime image.
+- **Pinning:** prefer `tag@sha256:<digest>` for reproducible builds. This is a recommendation, not a check. Dependabot only updates `dhi.io/python` references (`.github/dependabot.yml`).
+- **Registry access:** CI logs in to `dhi.io` only. A base from another private registry needs its own login step in `.github/workflows/ci.yml`.
+- **Docker Scout:** the informational preview applies the runtime base's signed VEX. If that cannot be retrieved and verified, for example because the base publishes none, the preview reports "Unavailable" and never blocks the build.
 
 ---
 
