@@ -8,16 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from scripts.validate_docker_base import get_candidate_dhi_bases
+from scripts.validate_docker_base import get_runtime_base
 
 pytestmark = pytest.mark.unit
 
 
 def test_release_image_uses_assessed_hardened_contract() -> None:
-    """Preserve static assets and pinned DHI families; trusted CI assesses provenance."""
+    """Preserve the non-root entrypoint and static assets; any base that builds and passes CI may supply them."""
     root = Path(__file__).resolve().parents[3]
     dockerfile = (root / "Dockerfile").read_text()
-    get_candidate_dhi_bases(dockerfile)
     assert "\nUSER 65532:65532\n" in dockerfile
     assert 'ENTRYPOINT ["python3", "/app/docker/entrypoint.py"]' in dockerfile
     assert 'CMD ["python3", "/app/docker/healthcheck.py"]' in dockerfile
@@ -33,25 +32,19 @@ def test_dockerignore_excludes_local_only_artifacts() -> None:
 
 
 def test_image_uses_matching_binary_wheel_runtime_without_extra_base_packages() -> None:
-    """Keep the builder and runtime family aligned without adding base packages."""
+    """Keep a builder/runtime pair that installs locked binary wheels, whichever base images supply them."""
     root = Path(__file__).resolve().parents[3]
     dockerfile = (root / "Dockerfile").read_text()
-    bases = get_candidate_dhi_bases(dockerfile)
     stages = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
-    assert stages == [
-        f"FROM {bases.builder} AS builder",
-        f"FROM {bases.runtime} AS runtime",
-    ]
+    assert [stage.rsplit(" AS ", 1)[1] for stage in stages] == ["builder", "runtime"]
+    assert stages[-1] == f"FROM {get_runtime_base(dockerfile)} AS runtime"
     assert "uv sync --frozen --no-dev --no-install-project --no-build\n" in dockerfile
     assert "package-patch" not in dockerfile
     assert not (root / "docker/patch_base_packages.py").exists()
     runtime = dockerfile.split(" AS runtime\n", 1)[1]
-    if "3.14-alpine@" in bases.runtime:
-        assert "USER 0:0" not in runtime
-    else:
-        cleanup, non_root = runtime.split("USER 65532:65532\n", 1)
-        assert "USER 0:0\nRUN [" in cleanup
-        assert "USER 0:0" not in non_root
+    users = [line for line in runtime.splitlines() if line.startswith("USER ")]
+    assert users
+    assert users[-1] == "USER 65532:65532"
 
 
 @pytest.mark.parametrize(
@@ -103,15 +96,11 @@ def test_runtime_smoke_check_is_valid_exec_form_python() -> None:
     """The shell must preserve the Python checks passed to the distroless image."""
     root = Path(__file__).resolve().parents[3]
     smoke = (root / "scripts/docker_smoke_test.sh").read_text()
-    start = 'echo "==> Checking runtime libc, binary wheels, pip absence, and OpenSSL inventory"\n'
+    start = 'echo "==> Checking pip absence and that the locked native wheels load on the runtime libc"\n'
     check = smoke.split(start, 1)[1].split('echo "==> Creating persistent volume', 1)[0]
     tokens = shlex.split(check)
     code = tokens[tokens.index("-c") + 1]
     compile(code, "runtime-smoke-check", "exec")
-    assert "release['ID'] == 'debian'" in code
-    assert "release['ID'] == 'alpine'" in code
-    assert "'manylinux'" in code
-    assert "'musllinux'" in code
-    assert "/usr/lib/python3/dist-packages" in code
-    assert "/var/lib/dpkg/status" in code
-    assert "/lib/apk/db/installed" in code
+    # A base-image change must never need a script change, so no check may depend on the distribution.
+    for distribution_specific in ("alpine", "debian", "dpkg", "/lib/apk", "VERSION_ID", "manylinux", "musllinux"):
+        assert distribution_specific.casefold() not in code.casefold()

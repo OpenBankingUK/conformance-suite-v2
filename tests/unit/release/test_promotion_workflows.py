@@ -106,7 +106,7 @@ def test_promotion_preserves_credential_boundary_without_scanner_dependencies() 
     assert "scripts.verify_build_evidence" in publish
     assert '--expected-digest "$expected" --require-revision-label' in publish
     assert "--runtime-base" not in publish
-    assert "scripts.validate_docker_base --candidate-dhi --stdin" in publish
+    assert "scripts.validate_docker_base --stdin" in publish
     assert "password: ${{ secrets.DOCKER_ORG_ACCESS_TOKEN }}" in publish
 
 

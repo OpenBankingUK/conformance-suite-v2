@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Continue the published-beta Docker Scout comparison when signed runtime-base
   VEX retrieval or verification fails for the PR preview.
+- Accept any Docker base image that builds and passes the image checks. CI no
+  longer validates the base image's registry, tag, digest or distribution, so a
+  base-image change or Dependabot digest bump is no longer rejected because of
+  its name or operating system. The Docker smoke test now checks behaviour (pip
+  is absent and the locked native wheels load) instead of OS identifiers and
+  package names; the non-root, no-shell, read-only filesystem and health checks
+  are unchanged.
 
 ## [2.0.0-beta.30] - 2026-11-26
 
