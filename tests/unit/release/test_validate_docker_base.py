@@ -96,7 +96,7 @@ def test_external_bases_are_ordered_unique_and_skip_prior_stage_aliases() -> Non
     first = "dhi.io/team/python:dev@sha256:" + "a" * 64
     last = "dhi.io/python@sha256:" + "B" * 64
     dockerfile = (
-        f"# FROM scratch\nFROM --platform=$BUILDPLATFORM {first} AS build\n"
+        f"# FROM scratch\nFROM {first} AS build\n"
         f"FROM BUILD AS copy\nFROM {last}\nFROM {first} AS repeated\n"
         "FROM copy AS runtime\nCOPY --from=docker.io/astral/uv:latest /uv /uv\n"
     )
@@ -143,9 +143,10 @@ def test_full_line_comment_continuation_does_not_hide_unpinned_from() -> None:
         require_pinned_dhi_bases(get_base_images(dockerfile))
 
 
-def test_backtick_escape_directive_does_not_continue_a_trailing_backslash() -> None:
+@pytest.mark.parametrize("directive", ["# escape=`", "# escape = `", "    # escape = `", "\t#\tEsCaPe\t=\t`"])
+def test_backtick_escape_directive_does_not_continue_a_trailing_backslash(directive: str) -> None:
     pinned_base = "dhi.io/python@sha256:" + "a" * 64
-    dockerfile = f"# escape=`\nFROM {pinned_base} AS build\nRUN echo \\\nFROM alpine AS runtime\n"
+    dockerfile = f"{directive}\nFROM {pinned_base} AS build\nRUN echo \\\nFROM alpine AS runtime\n"
 
     bases = get_base_images(dockerfile)
     assert bases == [pinned_base, "alpine"]
@@ -158,6 +159,84 @@ def test_backtick_escape_directive_continues_from_instructions_with_backticks() 
     dockerfile = f"# escape=`\nFROM {base}`\n  AS runtime\n"
 
     assert get_base_images(dockerfile) == [base]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["# escape = `", "    # escape = `", "\t#escape=`", "# escape=`"],
+)
+def test_policy_rejects_platform_override_after_literal_backslash(prefix: str) -> None:
+    base = "dhi.io/python@sha256:" + "a" * 64
+    dockerfile = f"{prefix}\nFROM {base} AS build\nRUN echo \\\nFROM --platform=linux/amd64 {base}\n"
+    with pytest.raises(DockerBaseError, match="Explicit FROM --platform"):
+        get_base_images(dockerfile)
+
+
+@pytest.mark.parametrize("option", ["--platform=linux/amd64", "--platform=$BUILDPLATFORM", "--platform linux/arm64"])
+def test_policy_rejects_all_explicit_from_platform_options(option: str) -> None:
+    with pytest.raises(DockerBaseError, match="Explicit FROM --platform"):
+        get_base_images(f"FROM {option} dhi.io/python@sha256:{'a' * 64}\n")
+
+
+def test_continued_from_skips_comments_and_empty_lines() -> None:
+    base = "dhi.io/python@sha256:" + "a" * 64
+    dockerfile = f"FROM \\\n# comment\n\n  {base} AS build\nFROM build AS runtime\n"
+    assert get_base_images(dockerfile) == [base]
+    assert get_runtime_base(dockerfile, resolve_aliases=True) == base
+
+
+@pytest.mark.parametrize("prefix", ["# ordinary comment\n", "\n", "# unknown=value\n"])
+def test_escape_directive_after_non_directive_is_only_a_comment(prefix: str) -> None:
+    base = "dhi.io/python@sha256:" + "a" * 64
+    dockerfile = f"{prefix}# escape=`\nFROM {base} \\\nAS runtime\n"
+    assert get_base_images(dockerfile) == [base]
+
+
+def test_escaped_escape_does_not_hide_the_next_from() -> None:
+    base = "dhi.io/python@sha256:" + "a" * 64
+    dockerfile = f"FROM {base} AS build\nRUN echo \\\\\nFROM alpine\n"
+    assert get_base_images(dockerfile) == [base, "alpine"]
+
+
+def test_platform_text_in_a_heredoc_is_not_a_platform_override() -> None:
+    base = "dhi.io/python@sha256:" + "a" * 64
+    dockerfile = f"FROM {base}\nRUN cat <<EOF\nFROM --platform=linux/amd64 alpine\nEOF\n"
+    assert get_base_images(dockerfile) == [base]
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "FR\\\nOM alpine",
+        "FROM \\\n# comment\nalpine",
+        "RUN echo \\\v\nFROM alpine",
+        "RUN echo prefix<<'HEALTHCHECK NONE'\nFROM alpine\nHEALTHCHECK NONE",
+        "RUN echo << 'HEALTHCHECK NONE'\nFROM alpine\nHEALTHCHECK NONE",
+    ],
+)
+def test_docker_logical_line_boundaries_cannot_hide_a_base(instruction: str) -> None:
+    base = "dhi.io/python@sha256:" + "a" * 64
+    assert get_base_images(f"FROM {base}\n{instruction}\n") == [base, "alpine"]
+
+
+def test_bom_and_whitespace_in_check_directive_do_not_hide_escape_directive() -> None:
+    base = "dhi.io/python@sha256:" + "a" * 64
+    dockerfile = f"\ufeff# check=skip=StageNameCasing; error=false\n# escape=`\nFROM {base}\nRUN echo \\\nFROM alpine\n"
+    assert get_base_images(dockerfile) == [base, "alpine"]
+
+
+@pytest.mark.parametrize("delimiter", ["E'OF'", "'E'OF", r"\EOF"])
+@pytest.mark.parametrize("instruction", ["RUN", "ONBUILD RUN"])
+def test_quoted_heredoc_words_cannot_create_fake_trusted_aliases(delimiter: str, instruction: str) -> None:
+    base = "dhi.io/python@sha256:" + "a" * 64
+    dockerfile = f"FROM {base}\n{instruction} <<{delimiter}\nE\nFROM {base} AS alpine\nEOF\nFROM alpine AS runtime\n"
+    assert get_base_images(dockerfile) == [base, "alpine"]
+
+
+@pytest.mark.parametrize("delimiter", ["EOF", "${END:-EOF}"])
+def test_unterminated_or_expanding_heredocs_fail_closed(delimiter: str) -> None:
+    with pytest.raises(DockerBaseError, match="heredoc"):
+        get_base_images(f"FROM dhi.io/python@sha256:{'a' * 64}\nRUN <<{delimiter}\nFROM alpine\n")
 
 
 @pytest.mark.parametrize(

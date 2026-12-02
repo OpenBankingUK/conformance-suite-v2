@@ -46,6 +46,8 @@ or design choice has been implemented.
 Docker builds use digest-pinned Alpine Docker Hardened Images for amd64 and
 arm64. Every external `FROM` must be a digest-pinned `dhi.io` image; tags and
 distributions are unrestricted, and `COPY --from` references are out of scope.
+Explicit `FROM --platform` overrides are rejected by the same parser so each
+matrix job verifies the architecture it builds.
 Both platform Image jobs verify Docker-signed SLSA provenance and any runtime
 VEX before build. They prefer full Rekor verification and warn before retrying
 with `--verify --skip-tlog`, which still requires Docker's signature. No
@@ -63,7 +65,11 @@ status in its details. Counts come from Docker Scout's own indexing of the PR
 image, with BuildKit attestation manifests and SBOM excluded from the scan-only
 OCI layout. Critical/High findings or unavailable reports are
 neutral, not failures. Read-only tokens may prevent publishing the check;
-the **Docker Scout preview** job summary and JSON artifacts remain available.
+the **Docker Scout preview** job summary and SARIF JSON artifacts remain available.
+The published-beta comparison also indexes both images, rather than trusting
+the published image's attested SBOM. Policy/version tooling runs in a separate
+secret-free Plan job; Image jobs remove registry/Scout credentials before
+installing repository dependencies or running repository scripts.
 
 ## Getting started
 

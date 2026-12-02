@@ -62,15 +62,27 @@ jobs:
 
   plan:
     name: Plan
+    # Repository tooling runs on a separate runner without registry credentials.
     runs-on: ubuntu-latest
     outputs:
       is_candidate: ${{ steps.classify.outputs.is_candidate }}
       is_hardened: ${{ steps.classify.outputs.is_hardened }}
       target_branch: ${{ steps.classify.outputs.target_branch }}
+      dhi_bases: ${{ steps.runtime_base.outputs.bases }}
+      runtime_base: ${{ steps.runtime_base.outputs.ref }}
+      raw_version: ${{ steps.metadata.outputs.raw_version }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install release-tooling dependencies
+        run: uv sync --frozen --no-install-project
 
       - name: Classify this run
         id: classify
@@ -98,6 +110,35 @@ jobs:
             echo "is_hardened=$is_hardened"
             echo "is_candidate=$is_candidate"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Validate digest-pinned DHI bases
+        id: runtime_base
+        run: |
+          set -euo pipefail
+          uv run python -m scripts.validate_docker_base --print-dhi-bases > "$RUNNER_TEMP/dhi-bases"
+          runtime_base="$(uv run python -c '
+          from pathlib import Path
+          from scripts.validate_docker_base import get_runtime_base
+          print(get_runtime_base(Path("Dockerfile").read_text(), resolve_aliases=True))
+          ')"
+          echo "ref=$runtime_base" >> "$GITHUB_OUTPUT"
+          echo "bases=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$RUNNER_TEMP/dhi-bases")" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve image version
+        id: metadata
+        env:
+          IS_CANDIDATE: ${{ steps.classify.outputs.is_candidate }}
+          TARGET_BRANCH: ${{ steps.classify.outputs.target_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$IS_CANDIDATE" == "true" ]]; then
+            result="$(uv run python -m scripts.validate_release --branch "$TARGET_BRANCH")"
+            echo "$result"
+            raw_version="$(jq -r '.raw_version' <<<"$result")"
+          else
+            raw_version="0.0.0+ci.${GITHUB_SHA}"
+          fi
+          echo "raw_version=$raw_version" >> "$GITHUB_OUTPUT"
 
   docker-build:
     name: Docker Build
@@ -208,62 +249,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: true
-
-      - name: Install release-tooling dependencies
-        run: uv sync --frozen --no-install-project
-
-      - name: Reject explicit FROM platform overrides
-        run: |
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          dockerfile = Path("Dockerfile").read_text()
-          escape_directive = re.search(r"(?im)^# escape=([`\\])\s*$", dockerfile)
-          escape = escape_directive.group(1) if escape_directive else "\\"
-          dockerfile = re.sub(r"(?im)^# escape=[`\\][ \t]*\r?\n", "", dockerfile)
-          dockerfile = re.sub(r"(?im)^[ \t]*#.*(?:\r?\n|$)", "", dockerfile)
-          dockerfile = re.sub(rf"{re.escape(escape)}\r?\n[ \t]*", " ", dockerfile)
-          if re.search(r"(?im)^[ \t]*FROM[ \t]+--platform(?:=|[ \t])", dockerfile):
-              print(
-                  "::error::Explicit FROM --platform overrides are not allowed; "
-                  "the image must consume the current matrix platform."
-              )
-              raise SystemExit(1)
-          PY
-
-      - name: Validate digest-pinned DHI bases
-        id: runtime_base
-        run: |
-          set -euo pipefail
-          uv run python -m scripts.validate_docker_base --print-dhi-bases > "$RUNNER_TEMP/dhi-bases"
-          runtime_base="$(uv run python -c '
-          from pathlib import Path
-          from scripts.validate_docker_base import get_runtime_base
-          print(get_runtime_base(Path("Dockerfile").read_text(), resolve_aliases=True))
-          ')"
-          echo "ref=$runtime_base" >> "$GITHUB_OUTPUT"
-
-      - name: Resolve image version
-        id: metadata
-        env:
-          IS_CANDIDATE: ${{ needs.plan.outputs.is_candidate }}
-          TARGET_BRANCH: ${{ needs.plan.outputs.target_branch }}
-        run: |
-          set -euo pipefail
-          if [[ "$IS_CANDIDATE" == "true" ]]; then
-            result="$(uv run python -m scripts.validate_release --branch "$TARGET_BRANCH")"
-            echo "$result"
-            raw_version="$(jq -r '.raw_version' <<<"$result")"
-          else
-            raw_version="0.0.0+ci.${GITHUB_SHA}"
-          fi
-          echo "raw_version=$raw_version" >> "$GITHUB_OUTPUT"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -298,9 +283,11 @@ jobs:
 
       - name: Verify Docker signatures for DHI bases
         timeout-minutes: 20
+        working-directory: ${{ runner.temp }}
         env:
           PLATFORM: ${{ matrix.platform }}
-          RUNTIME_BASE: ${{ steps.runtime_base.outputs.ref }}
+          DHI_BASES: ${{ needs.plan.outputs.dhi_bases }}
+          RUNTIME_BASE: ${{ needs.plan.outputs.runtime_base }}
           DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_ORG_USERNAME }}
           DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_ORG_ACCESS_TOKEN }}
         run: |
@@ -319,10 +306,12 @@ jobs:
             echo "::error::Docker Hub credentials are required for DHI signature verification."
             exit 1
           fi
-          if [[ ! -s "$RUNNER_TEMP/dhi-bases" ]]; then
-            echo "::error::Validated DHI base list is missing or empty."
-            exit 1
-          fi
+          # Treat outputs from the secret-free Plan job as data, never shell code.
+          jq -er --arg runtime "$RUNTIME_BASE" '
+            if type == "array" and length > 0 and index($runtime) != null
+              and all(.[]; type == "string" and test("^dhi[.]io/[a-zA-Z0-9._:/-]+@sha256:[0-9a-fA-F]{64}$"))
+            then .[] else error("Invalid validated DHI base list") end
+          ' <<< "$DHI_BASES" > "$work/dhi-bases"
 
           # A Rekor lookup failure is not proof of an invalid Docker signature.
           # Retry against Docker's key, never without signature verification.
@@ -418,7 +407,7 @@ jobs:
                 "$report/verification.json" > "$work/result.json"
               mv "$work/result.json" "$report/verification.json"
             fi
-          done < "$RUNNER_TEMP/dhi-bases"
+          done < "$work/dhi-bases"
           if [[ "$runtime_seen" != true ]]; then
             echo "::error::Runtime base was not verified."
             exit 1
@@ -437,7 +426,7 @@ jobs:
         # Provenance uses BuildKit's default SLSA version (v0.2 or v1).
         env:
           LOCAL_TAG: ob-conformance-candidate:${{ matrix.slug }}-${{ github.sha }}
-          RAW_VERSION: ${{ steps.metadata.outputs.raw_version }}
+          RAW_VERSION: ${{ needs.plan.outputs.raw_version }}
         run: |
           mkdir -p artifacts
           docker buildx build \
@@ -453,17 +442,18 @@ jobs:
             .
 
       - name: Report Docker Scout findings
-        # Run before further repository scripts, with read-only Hub credentials.
+        # Only system/pinned tools run here; no PR modules or dependencies are loaded.
         # Save the PR result independently of the optional published-beta comparison.
         if: env.PR_SCOUT_PREVIEW == 'true' || (matrix.slug == 'linux-amd64' && needs.plan.outputs.is_hardened == 'true')
         continue-on-error: true
         timeout-minutes: 10
+        working-directory: ${{ runner.temp }}
         env:
           COMPARE_BETA: ${{ matrix.slug == 'linux-amd64' && needs.plan.outputs.is_hardened == 'true' }}
           PUBLISHED_IMAGE: openbanking/conformance-suite-v2:2.0.0-beta-latest
-          RUNTIME_BASE: ${{ steps.runtime_base.outputs.ref }}
+          RUNTIME_BASE: ${{ needs.plan.outputs.runtime_base }}
           PLATFORM: ${{ matrix.platform }}
-          ARCHIVE: artifacts/image-${{ matrix.slug }}.tar
+          ARCHIVE: ${{ github.workspace }}/artifacts/image-${{ matrix.slug }}.tar
           DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_ORG_USERNAME }}
           DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_ORG_ACCESS_TOKEN }}
         run: |
@@ -486,15 +476,81 @@ jobs:
             exit 0
           fi
           rm -rf "$work"
-          mkdir -p "$work/oci"
+          mkdir -p "$work"
+          # Relative OCI names are valid image references for Scout's VEX matcher.
+          cd "$work"
 
-          # Keep the original archive intact for promotion. Scout must index the
-          # image itself: BuildKit's attested SBOM uses package identifiers that
-          # can mismatch the platform's Alpine advisories.
-          tar -xf "$ARCHIVE" -C "$work/oci"
+          # Preserve the source graph so ambiguous platform matches cannot be
+          # silently resolved by selecting the first manifest. All preparation
+          # uses system tools and isolated Python, never repository imports.
+          prepare_scan() {
+            local source="$1" destination="$2"; shift 2
+            skopeo copy --all --preserve-digests "$@" "$source" "oci:$destination:scan" || return
+            python3 -I - "$destination" "$PLATFORM" <<'PY' || return
+          import hashlib
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          layout, platform = Path(sys.argv[1]), sys.argv[2]
+          indexes = {"application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"}
+          manifests = {"application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}
+          matches = []
+
+          def blob(descriptor):
+              digest = descriptor["digest"]
+              if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                  raise ValueError("Invalid OCI descriptor digest")
+              data = (layout / "blobs/sha256" / digest[7:]).read_bytes()
+              if hashlib.sha256(data).hexdigest() != digest[7:]:
+                  raise ValueError("OCI descriptor digest mismatch")
+              return json.loads(data)
+
+          def visit(descriptor, ancestors):
+              if descriptor.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest":
+                  return
+              digest, media_type = descriptor["digest"], descriptor["mediaType"]
+              if digest in ancestors:
+                  raise ValueError("Cyclic OCI index")
+              if media_type in indexes:
+                  for child in blob(descriptor)["manifests"]:
+                      visit(child, ancestors | {digest})
+              elif media_type in manifests:
+                  declared = descriptor.get("platform")
+                  if declared and declared.get("os", "") + "/" + declared.get("architecture", "") != platform:
+                      return
+                  config = blob(blob(descriptor)["config"])
+                  if config.get("os", "") + "/" + config.get("architecture", "") == platform:
+                      matches.append(descriptor)
+              else:
+                  raise ValueError("Unsupported OCI descriptor")
+
+          index = json.loads((layout / "index.json").read_text())
+          if index.get("schemaVersion") != 2 or index.get("mediaType") not in indexes:
+              raise ValueError("Invalid OCI index")
+          for descriptor in index["manifests"]:
+              visit(descriptor, set())
+          if len(matches) != 1:
+              raise ValueError("Expected exactly one runnable manifest for the requested platform")
+          index["manifests"] = matches
+          # Skopeo's named reference belongs to the old root descriptor.
+          index["manifests"][0].setdefault("annotations", {})["org.opencontainers.image.ref.name"] = "scan"
+          (layout / "index.json").write_text(json.dumps(index) + "\n")
+          PY
+            jq -e '
+              .schemaVersion == 2 and .mediaType == "application/vnd.oci.image.index.v1+json"
+              and (.manifests | type == "array" and length == 1
+                and (.[0].mediaType | IN("application/vnd.oci.image.manifest.v1+json","application/vnd.docker.distribution.manifest.v2+json"))
+                and .[0].annotations["vnd.docker.reference.type"] != "attestation-manifest")
+            ' "$destination/index.json" >/dev/null || return
+            skopeo inspect --config "oci:$destination:scan" |
+              jq -e --arg platform "$PLATFORM" '.os + "/" + .architecture == $platform' >/dev/null
+          }
+
+          # Keep the promotion archive unchanged and let Scout index the image.
           scan_ready=true
-          if ! uv run python -m scripts.prepare_scout_scan_layout \
-              --source "$work/oci" --destination "$work/scan" --platform "$PLATFORM"; then
+          if ! prepare_scan "oci-archive:$ARCHIVE" "$work/scan"; then
             echo "::warning title=Scout preview unavailable::Could not isolate one non-attestation OCI manifest for $PLATFORM."
             scan_ready=false
           fi
@@ -519,8 +575,8 @@ jobs:
                   args=("${vex_args[@]}")
                   output=cves.json
                 fi
-                if docker scout cves "oci-dir://$work/scan" --platform "$PLATFORM" \
-                    "${args[@]}" --format gitlab --output "$work/$output"; then
+                if docker scout cves oci-dir://scan --platform "$PLATFORM" \
+                    "${args[@]}" --format sarif --output "$work/$output"; then
                   mv "$work/$output" "$report/$output"
                 else
                   echo "::warning::Docker Scout could not produce the $scan report for $PLATFORM."
@@ -543,12 +599,22 @@ jobs:
           fi
           immutable_image="${PUBLISHED_IMAGE%:*}@${published_manifest_digest}"
 
+          # Copy the immutable published leaf too: registry scans can reuse the
+          # same inaccurate BuildKit SBOM that the candidate scan must avoid.
+          printf '%s' "$DOCKER_SCOUT_HUB_PASSWORD" |
+            skopeo login --authfile "$work/registry-auth.json" --username "$DOCKER_SCOUT_HUB_USER" \
+              --password-stdin docker.io
+          if ! prepare_scan "docker://$immutable_image" "$work/published" --src-authfile "$work/registry-auth.json"; then
+            echo "::warning title=Scout impact report incomplete::Could not prepare the published image for Scout indexing."
+            exit 0
+          fi
+
           # Published provenance records the exact runtime base digest. Base
           # equality is reported separately from the candidate's findings.
           base_digest="${RUNTIME_BASE##*@}"
           published_base_digest="$(
             docker buildx imagetools inspect "$immutable_image" --format '{{json .Provenance}}' \
-              | python3 -c '
+              | python3 -I -c '
           import json
           import re
           import sys
@@ -583,17 +649,22 @@ jobs:
             base_status="**changed** from the published \`${published_base_digest}\`"
           fi
 
-          docker scout compare "oci-dir://$work/scan" --to "registry://$immutable_image" \
+          docker scout compare oci-dir://scan --to oci-dir://published \
             --platform "$PLATFORM" --ignore-unchanged --format markdown --output "$work/compare.md"
+          mkdir -p "$report"
+          cp "$work/compare.md" "$report/comparison.md"
+          jq -n --arg platform "$PLATFORM" --arg image "$immutable_image" \
+            '{platform:$platform, published_image:$image, indexing:"Scout indexes both images without attestation manifests"}' \
+            > "$report/comparison.json"
           if [[ "$PR_SCOUT_PREVIEW" != "true" ]]; then
-            docker scout cves "oci-dir://$work/scan" --platform "$PLATFORM" \
+            docker scout cves oci-dir://scan --platform "$PLATFORM" \
               --format only-packages --only-vuln-packages > "$work/cves.txt"
           fi
 
           {
             echo "## Docker Scout impact (${PLATFORM})"
             echo
-            echo "Informational only. Compares this candidate with the published manifest \`${immutable_image}\`, as reported by Docker Hub's Scout view. Builder-stage, tooling, CI and dev-dependency changes do not ship, so they cannot change these results."
+            echo "Informational only. Compares this candidate with the published manifest \`${immutable_image}\`. Docker Scout indexes both images from scan-only OCI layouts without BuildKit attestation manifests or SBOMs. Builder-stage, tooling, CI and dev-dependency changes do not ship, so they cannot change these results."
             echo
             echo "**Runtime base:** \`${RUNTIME_BASE}\` is ${base_status}. Base equality alone does not determine the candidate's vulnerability findings."
             echo
@@ -619,7 +690,9 @@ jobs:
         # login-action leaves the credential in ~/.docker/config.json until
         # post-job cleanup; remove it before any branch-controlled code runs.
         if: always()
-        run: docker logout dhi.io
+        run: |
+          docker logout dhi.io
+          rm -rf "$HOME/.docker/scout"
 
       - name: Upload PR Scout report
         if: always() && env.PR_SCOUT_PREVIEW == 'true'
@@ -632,8 +705,18 @@ jobs:
             ${{ runner.temp }}/scout-preview/cves-raw.json
             ${{ runner.temp }}/scout-preview/verification.json
             ${{ runner.temp }}/scout-preview/no-credentials
+            ${{ runner.temp }}/scout-preview/comparison.md
+            ${{ runner.temp }}/scout-preview/comparison.json
           retention-days: 7
           overwrite: true
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install release-tooling dependencies
+        run: uv sync --frozen --no-install-project
 
       - name: Load image for local verification
         id: load
@@ -669,7 +752,7 @@ jobs:
         if: needs.plan.outputs.is_hardened == 'true'
         env:
           EXPECTED_REVISION: ${{ github.sha }}
-          EXPECTED_VERSION: ${{ steps.metadata.outputs.raw_version }}
+          EXPECTED_VERSION: ${{ needs.plan.outputs.raw_version }}
           IMAGE_REF: ${{ steps.load.outputs.local_tag }}
         run: |
           set -euo pipefail
@@ -724,12 +807,13 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          python3 <<'PY'
+          python3 -I <<'PY'
           import html
           import json
           import os
           import re
           from pathlib import Path
+          from urllib.parse import unquote
 
           levels = ["Critical", "High", "Medium", "Low", "Unknown"]
           modes = {"rekor": "Docker key + Rekor", "docker-key": "Docker key; Rekor skipped (fallback)"}
@@ -750,15 +834,52 @@ jobs:
           def read(path):
               return json.loads(path.read_text())
 
-          def counts(report):
-              if not isinstance(report, dict) or report.get("scan", {}).get("status") != "success":
+          def findings(report):
+              if not isinstance(report, dict) or report.get("version") != "2.1.0":
+                  raise ValueError("Expected SARIF 2.1.0")
+              runs = report["runs"]
+              if not isinstance(runs, list) or len(runs) != 1:
+                  raise ValueError("Expected one Scout run")
+              run = runs[0]
+              driver = run["tool"]["driver"]
+              if driver["name"] != "docker scout":
+                  raise ValueError("Unexpected report producer")
+              rules, results = driver["rules"], run["results"]
+              if not isinstance(rules, list) or not isinstance(results, list):
+                  raise ValueError("Missing SARIF rules or results")
+              invocations = run.get("invocations", [])
+              if not isinstance(invocations, list) or not all(i.get("executionSuccessful") is True for i in invocations):
                   raise ValueError("Unsuccessful scan")
-              vulnerabilities = report["vulnerabilities"]
-              if not isinstance(vulnerabilities, list) or not all(
-                  isinstance(v, dict) and v.get("severity") in levels for v in vulnerabilities
-              ):
-                  raise ValueError("Unknown report schema")
-              return [sum(v["severity"] == level for v in vulnerabilities) for level in levels]
+              severities = {level.upper(): level for level in levels[:-1]}
+              severities["UNSPECIFIED"] = "Unknown"
+              found = {}
+              for result in results:
+                  index = result["ruleIndex"]
+                  if type(index) is not int or not 0 <= index < len(rules):
+                      raise ValueError("Invalid SARIF rule index")
+                  rule = rules[index]
+                  advisory = rule["id"]
+                  if not isinstance(advisory, str) or not advisory or advisory != result["ruleId"]:
+                      raise ValueError("Mismatched SARIF rule")
+                  severity = severities[rule["properties"]["cvssV3_severity"]]
+                  purls = rule["properties"]["purls"]
+                  if not isinstance(purls, list) or not purls:
+                      raise ValueError("Missing package URLs")
+                  for purl in purls:
+                      if not isinstance(purl, str) or not purl.startswith("pkg:"):
+                          raise ValueError("Invalid package URL")
+                      package, separator, version = purl[4:].split("?", 1)[0].split("#", 1)[0].rpartition("@")
+                      if not separator or "/" not in package or not version:
+                          raise ValueError("Missing package identity")
+                      finding = (severity, advisory, unquote(package.split("/", 1)[1]), unquote(version))
+                      key = (advisory, purl)
+                      if key in found and found[key] != finding:
+                          raise ValueError("Conflicting package findings")
+                      found[key] = finding
+              return found
+
+          def counts(found):
+              return [sum(f[0] == level for f in found.values()) for level in levels]
 
           def clean(value):
               # Artifact strings are untrusted: no control characters, HTML,
@@ -786,12 +907,13 @@ jobs:
                       if vex["attestations"] != 0 or vex["verification"] != "not-applicable":
                           raise ValueError("Invalid absent VEX status")
                       vex_status = "No runtime VEX published; no base VEX filtering"
-                  raw = counts(read(directory / "cves-raw.json"))
-                  filtered_report = read(directory / "cves.json")
-                  filtered = counts(filtered_report)
-                  suppressed = [r - f for r, f in zip(raw, filtered)]
-                  if min(suppressed) < 0:
+                  raw_findings = findings(read(directory / "cves-raw.json"))
+                  filtered_findings = findings(read(directory / "cves.json"))
+                  if any(raw_findings.get(key) != value for key, value in filtered_findings.items()):
                       raise ValueError("Inconsistent raw and filtered snapshots")
+                  raw = counts(raw_findings)
+                  filtered = counts(filtered_findings)
+                  suppressed = [r - f for r, f in zip(raw, filtered)]
               except (OSError, ValueError, KeyError, TypeError, AttributeError):
                   conclusion = "neutral"
                   title.append(f"{arch}: unavailable")
@@ -807,21 +929,12 @@ jobs:
               provenance = "; ".join(f'base {i}: {modes[b["provenance"]]}' for i, b in enumerate(bases, 1))
               statuses.append(f"**{platform}:** {provenance}. Runtime VEX: {vex_status}.")
               details.append(f"\nPackage findings for {platform}")
-              vulnerabilities = filtered_report["vulnerabilities"]
-              if not vulnerabilities:
+              if not filtered_findings:
                   details.append("No findings.")
               else:
                   details.append("Severity\tAdvisory\tPackage\tInstalled version")
-                  for v in sorted(vulnerabilities, key=lambda v: levels.index(v["severity"])):
-                      identifiers = v.get("identifiers")
-                      advisory = identifiers[0].get("value") if isinstance(identifiers, list) and identifiers and isinstance(identifiers[0], dict) else v.get("cve")
-                      location = v.get("location")
-                      dependency = location.get("dependency", {}) if isinstance(location, dict) else {}
-                      dependency = dependency if isinstance(dependency, dict) else {}
-                      package = dependency.get("package", {})
-                      name = package.get("name") if isinstance(package, dict) else None
-                      details.append("\t".join(clean(x if x is not None else "Not reported") for x in
-                                              (v["severity"], advisory, name, dependency.get("version"))))
+                  for finding in sorted(filtered_findings.values(), key=lambda f: levels.index(f[0])):
+                      details.append("\t".join(clean(value) for value in finding))
           summary += ["", *statuses, "",
                       "Rekor fallback still verifies Docker's signature. Critical/High findings or unavailable reports conclude neutral; otherwise success.",
                       f"[Full raw/filtered JSON and verification artifacts (7 days)]({run_url}).",

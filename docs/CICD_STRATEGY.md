@@ -250,15 +250,22 @@ The workflow run's **Summary** shows the same totals. Each row counts affected
 package/advisory pairs on that platform, not distinct CVE IDs across packages
 or platforms. Counts come from Docker Scout's own indexing of the PR image; a
 scan-only OCI layout excludes BuildKit's attestation manifests and SBOM to avoid
-their package-identifier mismatches.
+their package-identifier mismatches. System Skopeo and isolated Python walk
+nested indexes and require exactly one non-attestation manifest whose image
+config matches the requested platform. The promotion archive is not modified.
+Scans use relative OCI-layout names so Scout can parse the image reference for
+VEX matching; absolute filesystem paths can prevent that matching.
 The check scans the PR merge build's OCI archives without pushing an image. It
 runs separate raw (VEX disabled) and filtered scans, applying Docker's
 signature-verified, platform-specific VEX for the exact pinned DHI runtime base.
 A base that publishes no VEX is explicitly reported and scanned without base
 VEX filtering. Download `scout-preview-linux-amd64` or
 `scout-preview-linux-arm64` from the workflow run's artifacts for the full
-`cves-raw.json`, filtered `cves.json`, and `verification.json` (retained seven
-days). **Unavailable** means the build, credentials, verification evidence or
+`cves-raw.json`, filtered `cves.json` (Scout SARIF 2.1.0), and `verification.json`
+(retained seven days). SARIF avoids Scout 1.29.0's GitLab-report formatter crash.
+Counts use result-linked rule severities and package URLs, de-duplicating
+package/advisory pairs rather than counting repeated locations.
+**Unavailable** means the build, credentials, verification evidence or
 report was unavailable, not that there were zero findings. Malformed or
 inconsistent snapshots are also unavailable. The scan is a snapshot: Scout's CLI, advisory
 database, or base VEX may change, and the published image may therefore show
@@ -275,10 +282,21 @@ a warning, not a job failure, and the summary/artifacts remain available.
 For the delta rather than the totals, the `Image (linux/amd64)` job also adds
 a **Docker Scout impact** summary for every hardened build. It compares the
 candidate with the published `2.0.0-beta-latest` and reports whether the runtime
-base digest differs. The PR preview does not need that baseline to succeed.
-The step uses the read-only Docker Hub credentials already used for DHI
-pulls, runs a checksum-pinned Scout CLI
-rather than repository code and never pushes. The CLI installation and DHI
+base digest differs. Both images are indexed from scan-only OCI layouts;
+neither side reuses BuildKit's attested SBOM. The published tag is resolved once
+to an immutable digest, recorded with `comparison.md` in the amd64 report artifact.
+The PR preview does not need that baseline to succeed.
+
+The secret-free **Plan** job runs repository policy/version tooling on a
+separate runner. Image jobs use system tools, isolated inline Python (`-I`)
+and the checksum-pinned Scout CLI while registry credentials are available,
+never repository modules or dependency installation on the host. Verification
+and reporting run outside the checkout. Docker/Scout credentials and temporary
+Skopeo authentication are removed, and reports are uploaded, before setting up
+uv or running repository evidence/smoke-test scripts. Workflow changes still
+require trusted review; this isolation is not a substitute for that review or
+least-privilege registry tokens. Nothing in reporting pushes an image.
+The CLI installation and DHI
 signature verification are blocking; the comparison and CVE reporting remain
 informational. Missing pull/verification credentials block Image builds.
 Scout reports DHI findings that Docker's own
@@ -780,7 +798,11 @@ Every external Dockerfile `FROM` base must be a **Docker Hardened Image (DHI)**
 at `dhi.io/<repo>[:<tag>]@sha256:<64 hex digits>`. CI checks all stages, not just
 the runtime, de-duplicates references and resolves prior stage aliases.
 Other/look-alike registries, unpinned references, ARG-based references and
-`scratch` fail policy validation. `COPY --from` images are outside this policy.
+`scratch` fail policy validation. Explicit `FROM --platform` overrides also fail,
+so verification and BuildKit consume the same matrix platform. The shared parser
+handles Docker parser directives, continuations and quoted heredocs; ambiguous
+heredoc delimiter expansion is rejected rather than guessed.
+`COPY --from` images are outside this policy.
 `scripts.validate_docker_base --print-dhi-bases` enforces it; the default and
 `--print-runtime-base` reader modes retain their permissive release-tooling behaviour.
 
@@ -789,7 +811,8 @@ The Dockerfile must use a multi-stage build: all package installation and build 
 ### Changing the base image
 
 Edit the `FROM` lines in the `Dockerfile`; a Dependabot digest bump is the same
-kind of change. Both platform Image jobs validate the policy, install the
+kind of change. The secret-free Plan job validates the policy before either
+platform Image job can start. Both Image jobs install the
 checksum-pinned Scout CLI and verify Docker-signed SLSA provenance for every
 base before building. The signed subject digest must match the pinned index's
 platform manifest. The new image must also build, pass smoke tests, and pass

@@ -2,21 +2,24 @@
 
 The default and ``--print-runtime-base`` modes remain permissive readers for
 release tooling. ``--print-dhi-bases`` validates every external FROM base, not
-COPY --from images, without restricting DHI tags, distributions or digests.
+COPY --from images, and rejects platform overrides so verification covers the
+matrix platform actually consumed. DHI tags and distributions are unrestricted.
 """
 
 from __future__ import annotations
 
 import argparse
 import re
+import shlex
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 
 _FROM_PATTERN = re.compile(r"^\s*FROM\s+(.+?)\s*$", re.IGNORECASE)
-_INSTRUCTION_PATTERN = re.compile(r"^\s*(RUN|COPY|ADD)\b", re.IGNORECASE)
-_PARSER_DIRECTIVE_PATTERN = re.compile(r"^#\s*[a-zA-Z][a-zA-Z0-9]*\s*=\s*[^\s]+\s*$")
-_ESCAPE_DIRECTIVE_PATTERN = re.compile(r"^#\s*escape\s*=\s*([^\s]+)\s*$", re.IGNORECASE)
+_INSTRUCTION_PATTERN = re.compile(r"^\s*(?:ONBUILD\s+)?(RUN|COPY|ADD)\b", re.IGNORECASE)
+_PARSER_DIRECTIVE_PATTERN = re.compile(r"^#[ \t]*(syntax|escape|check)[ \t]*=[ \t]*(.+?)[ \t]*$", re.IGNORECASE)
+_SHELL_WORD_PATTERN = re.compile(r"""(?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+""")
+_HEREDOC_PATTERN = re.compile(r"^\d*<<(-?)([^<]+)$")
 _DHI_PATTERN = re.compile(
     r"dhi\.io/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
     r"(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*"
@@ -25,81 +28,62 @@ _DHI_PATTERN = re.compile(
 
 
 def _heredoc_markers(instruction: str) -> list[tuple[str, bool]]:
-    """Return Dockerfile heredoc delimiters declared by an instruction."""
+    """Recognize BuildKit heredoc words without treating embedded redirects as bodies."""
     markers: list[tuple[str, bool]] = []
-    quote: str | None = None
-    escaped = False
     index = 0
     while index < len(instruction):
-        char = instruction[index]
-        if escaped:
-            escaped = False
-        elif char == "\\" and quote != "'":
-            escaped = True
-        elif quote is not None:
-            if char == quote:
-                quote = None
-        elif char in {"'", '"'}:
-            quote = char
-        elif char == "#" and (index == 0 or instruction[index - 1].isspace()):
-            break
-        elif instruction.startswith("<<", index) and not instruction.startswith("<<<", index):
-            index += 2
-            strip_tabs = index < len(instruction) and instruction[index] == "-"
-            if strip_tabs:
-                index += 1
-            while index < len(instruction) and instruction[index].isspace():
-                index += 1
-            if index >= len(instruction):
-                break
-            delimiter_quote = instruction[index] if instruction[index] in {"'", '"'} else None
-            if delimiter_quote is not None:
-                index += 1
-                end = instruction.find(delimiter_quote, index)
-                if end < 0:
-                    break
-                delimiter = instruction[index:end]
-                index = end + 1
-            else:
-                start = index
-                while index < len(instruction) and not instruction[index].isspace():
-                    index += 1
-                delimiter = instruction[start:index]
-            if delimiter:
-                markers.append((delimiter, strip_tabs))
+        if instruction[index].isspace():
+            index += 1
             continue
-        index += 1
+        word = _SHELL_WORD_PATTERN.match(instruction, index)
+        if word is None:
+            raise DockerBaseError("Unsupported quoting in a Dockerfile heredoc instruction.")
+        index = word.end()
+        marker = _HEREDOC_PATTERN.fullmatch(word.group())
+        if marker is not None:
+            delimiter = marker.group(2)
+            # Do not guess BuildKit's parameter-expansion rules at this policy boundary.
+            if "$" in delimiter:
+                raise DockerBaseError("Parameter expansion in Dockerfile heredoc delimiters is unsupported.")
+            markers.append((shlex.split(delimiter)[0], marker.group(1) == "-"))
     return markers
 
 
 def _instruction_lines(dockerfile: str) -> Iterator[str]:
     """Yield Dockerfile instructions while omitting heredoc bodies."""
-    lines = dockerfile.splitlines()
+    lines = [line.rstrip("\r") for line in dockerfile.removeprefix("\ufeff").split("\n")]
     escape_character = "\\"
     for line in lines:
-        if _PARSER_DIRECTIVE_PATTERN.fullmatch(line) is not None:
-            escape_directive = _ESCAPE_DIRECTIVE_PATTERN.fullmatch(line)
-            if escape_directive is not None and escape_directive.group(1) in {"\\", "`"}:
-                escape_character = escape_directive.group(1)
-            continue
-        break
+        directive = _PARSER_DIRECTIVE_PATTERN.fullmatch(line.lstrip())
+        if directive is None:
+            break
+        if directive.group(1).casefold() == "escape":
+            escape_character = directive.group(2)
+            if escape_character not in {"\\", "`"}:
+                raise DockerBaseError("Unsupported Dockerfile escape directive.")
 
     index = 0
     while index < len(lines):
         if not lines[index].strip() or lines[index].lstrip().startswith("#"):
-            yield lines[index]
             index += 1
             continue
         parts = [lines[index]]
         index += 1
-        while parts[-1].rstrip().endswith(escape_character) and index < len(lines):
-            parts[-1] = parts[-1].rstrip()[:-1]
+        while parts[-1].rstrip(" \t").endswith(escape_character) and index < len(lines):
+            if parts[-1].rstrip(" \t").endswith(escape_character * 2):
+                break
+            parts[-1] = parts[-1].rstrip(" \t")[:-1]
+            # BuildKit ignores comment/empty lines within a continued instruction.
+            while index < len(lines) and (not lines[index].strip() or lines[index].lstrip().startswith("#")):
+                index += 1
+            if index == len(lines):
+                break
             parts.append(lines[index])
             index += 1
-        instruction = " ".join(parts)
+        instruction = "".join(parts)
         yield instruction
 
-        if _INSTRUCTION_PATTERN.match(instruction) is None:
+        if _INSTRUCTION_PATTERN.match(instruction) is None or "<<" not in instruction:
             continue
         for delimiter, strip_tabs in _heredoc_markers(instruction):
             while index < len(lines):
@@ -108,6 +92,8 @@ def _instruction_lines(dockerfile: str) -> Iterator[str]:
                 terminator = body_line.lstrip("\t") if strip_tabs else body_line
                 if terminator == delimiter:
                     break
+            else:
+                raise DockerBaseError("Unterminated Dockerfile heredoc.")
 
 
 class DockerBaseError(ValueError):
@@ -122,6 +108,10 @@ def _stages(dockerfile: str, *, strict: bool = False) -> Iterator[tuple[str, str
         if match is None:
             continue
         tokens = match.group(1).split()
+        if strict and tokens and tokens[0].casefold().split("=", 1)[0] == "--platform":
+            raise DockerBaseError(
+                "Explicit FROM --platform overrides are not allowed; the image must consume the current matrix platform."
+            )
         if tokens and tokens[0].casefold().startswith("--platform="):
             tokens.pop(0)
         if len(tokens) == 1:
@@ -146,7 +136,7 @@ def _external_stages(dockerfile: str) -> list[str]:
 
 
 def get_base_images(dockerfile: str) -> list[str]:
-    """Return unique external FROM bases in stage order, resolving prior aliases."""
+    """Return unique external FROM bases, rejecting explicit platform overrides."""
     return list(dict.fromkeys(_external_stages(dockerfile)))
 
 
@@ -207,7 +197,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     output.add_argument(
         "--print-dhi-bases",
         action="store_true",
-        help="Require digest-pinned dhi.io FROM bases and print each external base once.",
+        help="Require digest-pinned dhi.io FROM bases without platform overrides and print each external base once.",
     )
     return parser.parse_args(argv)
 

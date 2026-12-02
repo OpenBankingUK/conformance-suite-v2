@@ -34,6 +34,13 @@ verification is preferred; a failure warns and retries with `--verify
 provenance, subject mismatches, malformed VEX and missing credentials fail
 closed. No published runtime VEX is allowed and reported explicitly; it is
 not the same as failing to retrieve or verify a published document.
+The same Dockerfile parser rejects all explicit `FROM --platform` overrides,
+including continued instructions and whitespace variants of parser directives.
+Policy/version preparation runs in a separate secret-free Plan job. Image jobs
+run only system/pinned tooling and isolated inline Python until Docker/Scout and
+temporary Skopeo credentials have been removed; repository dependencies and
+scripts run afterward. Workflow changes still need trusted review and registry
+tokens must remain least-privilege.
 
 For PRs into `main`, open **Docker Scout vulnerabilities**. Its title contains
 VEX-filtered counts for both final runtime images. Details include raw and
@@ -42,14 +49,18 @@ VEX/Rekor status and sanitized package findings. Counts come from Docker Scout's
 own indexing of the PR image; the scan-only OCI layout excludes BuildKit's
 attestation manifests and SBOM. Any Critical/High finding or
 unavailable platform report yields **neutral**; otherwise **success**. Unknown
-schemas or incomplete scans never produce zero counts. Download raw/filtered
-JSON and verification artifacts, retained seven days, for full evidence.
+schemas or incomplete scans never produce zero counts. Raw/filtered JSON uses
+Scout SARIF 2.1.0 rather than the crashing GitLab formatter; counts de-duplicate
+package/advisory pairs from result-linked rules, not result locations.
+Download those reports and verification artifacts, retained seven days, for full evidence.
 The **Docker Scout preview** job also displays counts and guarded package logs.
 Only that job requests `checks: write`, posting against the PR head SHA rather
 than the merge SHA used for the build. Read-only fork/Dependabot tokens warn
 if check creation is refused; the job summary and artifacts remain available.
 `Image (linux/amd64)` still shows the **Docker Scout impact** comparison with
 the published `2.0.0-beta-latest` and whether the runtime base digest changed.
+Both sides now use Scout indexing without attested SBOMs; the published tag is
+resolved to an immutable digest recorded alongside the comparison artifact.
 Neither Scout report is a merge or publication requirement. See
 [CI/CD Strategy §3.2](CICD_STRATEGY.md#docker-scout-results-on-published-images)
 for why published Scout results often stay the same between betas.
@@ -102,9 +113,16 @@ approval. To evaluate it, use a published preview image:
 2. Confirm the effect locally, without changing the registry:
 
    ```bash
-   docker scout cves --platform linux/amd64 --vex-location base-amd64.vex.json \
-     registry://openbanking/conformance-suite-v2:<preview-version>
+   skopeo copy --override-os linux --override-arch amd64 --preserve-digests \
+     docker://openbanking/conformance-suite-v2:<preview-version> \
+     oci:preview-scan:scan
+   docker scout cves --platform linux/amd64 --only-vex-affected \
+     --vex-location base-amd64.vex.json oci-dir://preview-scan
    ```
+
+   The single-platform copy excludes BuildKit attestations so Scout indexes the
+   image instead of reusing its attested SBOM. CI additionally validates the
+   original index graph to reject ambiguous platform matches.
 
 3. Only after approval, attach it to that preview image with credentials that
    can write to the repository, then check Docker Hub's view of the image:

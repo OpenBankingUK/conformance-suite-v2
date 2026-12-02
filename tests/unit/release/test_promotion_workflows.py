@@ -154,22 +154,29 @@ def test_promotion_run_blocks_do_not_interpolate_dynamic_github_context() -> Non
 
 def test_dhi_policy_and_signature_verification_block_every_platform_before_build() -> None:
     ci = (WORKFLOWS / "ci.yml").read_text()
+    plan = ci.split("\n  plan:\n", 1)[1].split("\n  docker-build:\n", 1)[0]
+    assert "secrets." not in plan and "docker/login-action" not in plan
+    policy = plan.split("      - name: Validate digest-pinned DHI bases\n", 1)[1].split("      - name:", 1)[0]
+    assert "--print-dhi-bases" in policy
+    assert "continue-on-error" not in policy and "        if:" not in policy
     image = ci.split("\n  image:\n", 1)[1].split("\n  scout-preview:\n", 1)[0]
+    assert "    needs: plan\n" in image
     assert "platform: linux/amd64" in image and "platform: linux/arm64" in image
     names = (
-        "Validate digest-pinned DHI bases",
         "Install pinned Docker Scout",
         "Verify Docker signatures for DHI bases",
         "Build image archive",
     )
     positions = [image.index(f"      - name: {name}\n") for name in names]
     assert positions == sorted(positions)
-    for name in names[:3]:
+    for name in names:
         step = image.split(f"      - name: {name}\n", 1)[1].split("      - name:", 1)[0]
         assert "continue-on-error" not in step
         assert "        if:" not in step
     verify = image.split("      - name: Verify Docker signatures for DHI bases\n", 1)[1].split("      - name:", 1)[0]
-    assert 'done < "$RUNNER_TEMP/dhi-bases"' in verify
+    assert "DHI_BASES: ${{ needs.plan.outputs.dhi_bases }}" in verify
+    assert "RUNTIME_BASE: ${{ needs.plan.outputs.runtime_base }}" in verify
+    assert 'done < "$work/dhi-bases"' in verify
     assert "--verify --skip-tlog" in verify
     report = image.split("      - name: Report Docker Scout findings\n", 1)[1].split("      - name:", 1)[0]
     assert "continue-on-error: true" in report
@@ -177,6 +184,27 @@ def test_dhi_policy_and_signature_verification_block_every_platform_before_build
     upload = image.split("      - name: Upload PR Scout report\n", 1)[1].split("      - name:", 1)[0]
     assert "if: always() && env.PR_SCOUT_PREVIEW == 'true'" in upload
     assert "/cves-raw.json" in upload and "/cves.json" in upload and "/verification.json" in upload
+    assert "/comparison.md" in upload and "/comparison.json" in upload
+
+
+def test_image_credentials_are_removed_before_repository_tooling_or_dependencies_run() -> None:
+    ci = (WORKFLOWS / "ci.yml").read_text()
+    image = ci.split("\n  image:\n", 1)[1].split("\n  scout-preview:\n", 1)[0]
+    before, after = image.split("      - name: Log out of dhi.io before running repository scripts\n", 1)
+    cleanup, later = after.split("      - name:", 1)
+    assert "if: always()" in cleanup
+    assert "docker logout dhi.io" in cleanup and '"$HOME/.docker/scout"' in cleanup
+    for repository_execution in ("setup-uv", "uv sync", "uv run", "python3 -m scripts", "./scripts/"):
+        assert repository_execution not in before
+    assert "secrets." not in later and "docker/login-action" not in later
+    assert later.index("Upload PR Scout report") < later.index("Set up uv") < later.index("Load image")
+    for name in ("Verify Docker signatures for DHI bases", "Report Docker Scout findings"):
+        step = before.split(f"      - name: {name}\n", 1)[1].split("      - name:", 1)[0]
+        assert "working-directory: ${{ runner.temp }}" in step
+        assert 'trap \'rm -rf "$work" "$HOME/.docker/scout"\' EXIT' in step
+    report = before.split("      - name: Report Docker Scout findings\n", 1)[1]
+    assert "python3 -I -" in report and "python3 -I -c" in report
+    assert "scripts.prepare_scout_scan_layout" not in report
 
 
 def test_scout_check_has_only_job_scoped_write_permission_and_pr_head_sha() -> None:

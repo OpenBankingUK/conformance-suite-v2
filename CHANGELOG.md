@@ -27,6 +27,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Use one Dockerfile parser for DHI and platform policy, honoring whitespace in
+  parser directives, logical-line continuations and quoted heredocs so real
+  stages cannot be hidden or confused with heredoc content.
+- Isolate repository policy/version tooling in a secret-free CI job and remove
+  registry/Scout credentials before installing dependencies or running repository
+  scripts on Image runners. Scan preparation uses system tools and isolated Python.
+- Use Scout SARIF reports instead of the crashing GitLab formatter, with validated,
+  de-duplicated package/advisory counts and exact raw/filtered consistency checks.
+  Index both the candidate and immutable published baseline without BuildKit
+  attested SBOMs, using relative OCI references so VEX matching works; retain the
+  comparison and its baseline digest as PR artifacts.
 - Keep the optional published-beta Docker Scout comparison independent of
   advisory scan failures. Save separate raw and VEX-filtered reports with
   verification evidence; malformed or incomplete reports never imply zero findings.
