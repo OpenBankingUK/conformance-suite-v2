@@ -15,6 +15,8 @@ from pathlib import Path
 
 _FROM_PATTERN = re.compile(r"^\s*FROM\s+(.+?)\s*$", re.IGNORECASE)
 _INSTRUCTION_PATTERN = re.compile(r"^\s*(RUN|COPY|ADD)\b", re.IGNORECASE)
+_PARSER_DIRECTIVE_PATTERN = re.compile(r"^#\s*[a-zA-Z][a-zA-Z0-9]*\s*=\s*[^\s]+\s*$")
+_ESCAPE_DIRECTIVE_PATTERN = re.compile(r"^#\s*escape\s*=\s*([^\s]+)\s*$", re.IGNORECASE)
 _DHI_PATTERN = re.compile(
     r"dhi\.io/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
     r"(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*"
@@ -73,6 +75,15 @@ def _heredoc_markers(instruction: str) -> list[tuple[str, bool]]:
 def _instruction_lines(dockerfile: str) -> Iterator[str]:
     """Yield Dockerfile instructions while omitting heredoc bodies."""
     lines = dockerfile.splitlines()
+    escape_character = "\\"
+    for line in lines:
+        if _PARSER_DIRECTIVE_PATTERN.fullmatch(line) is not None:
+            escape_directive = _ESCAPE_DIRECTIVE_PATTERN.fullmatch(line)
+            if escape_directive is not None and escape_directive.group(1) in {"\\", "`"}:
+                escape_character = escape_directive.group(1)
+            continue
+        break
+
     index = 0
     while index < len(lines):
         if not lines[index].strip() or lines[index].lstrip().startswith("#"):
@@ -81,7 +92,7 @@ def _instruction_lines(dockerfile: str) -> Iterator[str]:
             continue
         parts = [lines[index]]
         index += 1
-        while parts[-1].rstrip().endswith("\\") and index < len(lines):
+        while parts[-1].rstrip().endswith(escape_character) and index < len(lines):
             parts[-1] = parts[-1].rstrip()[:-1]
             parts.append(lines[index])
             index += 1

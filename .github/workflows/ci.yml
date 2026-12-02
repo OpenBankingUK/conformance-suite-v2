@@ -226,6 +226,7 @@ jobs:
           escape_directive = re.search(r"(?im)^# escape=([`\\])\s*$", dockerfile)
           escape = escape_directive.group(1) if escape_directive else "\\"
           dockerfile = re.sub(r"(?im)^# escape=[`\\][ \t]*\r?\n", "", dockerfile)
+          dockerfile = re.sub(r"(?im)^[ \t]*#.*(?:\r?\n|$)", "", dockerfile)
           dockerfile = re.sub(rf"{re.escape(escape)}\r?\n[ \t]*", " ", dockerfile)
           if re.search(r"(?im)^[ \t]*FROM[ \t]+--platform(?:=|[ \t])", dockerfile):
               print(

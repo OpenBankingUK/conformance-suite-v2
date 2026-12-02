@@ -143,6 +143,23 @@ def test_full_line_comment_continuation_does_not_hide_unpinned_from() -> None:
         require_pinned_dhi_bases(get_base_images(dockerfile))
 
 
+def test_backtick_escape_directive_does_not_continue_a_trailing_backslash() -> None:
+    pinned_base = "dhi.io/python@sha256:" + "a" * 64
+    dockerfile = f"# escape=`\nFROM {pinned_base} AS build\nRUN echo \\\nFROM alpine AS runtime\n"
+
+    bases = get_base_images(dockerfile)
+    assert bases == [pinned_base, "alpine"]
+    with pytest.raises(DockerBaseError, match="digest-pinned dhi.io"):
+        require_pinned_dhi_bases(bases)
+
+
+def test_backtick_escape_directive_continues_from_instructions_with_backticks() -> None:
+    base = "dhi.io/python@sha256:" + "b" * 64
+    dockerfile = f"# escape=`\nFROM {base}`\n  AS runtime\n"
+
+    assert get_base_images(dockerfile) == [base]
+
+
 @pytest.mark.parametrize(
     "base",
     [

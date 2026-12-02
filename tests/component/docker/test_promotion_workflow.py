@@ -994,6 +994,7 @@ def test_policy_step_blocks_before_credentials_and_resolves_runtime_aliases(tmp_
     [
         ("FROM --platform=linux/amd64 example:latest\n", True),
         ("# escape=`\nFROM `\n  --platform=linux/amd64 example:latest\n", True),
+        ("# comment \\\nFROM --platform=linux/amd64 example:latest\n", True),
         ("FROM example:latest\n", False),
         ("# FROM --platform=linux/amd64 example:latest\nFROM example:latest\n", False),
     ],
