@@ -918,6 +918,33 @@ def test_policy_step_blocks_before_credentials_and_resolves_runtime_aliases(tmp_
     assert (tmp_path / "dhi-bases").read_text() == base + "\n"
 
 
+@pytest.mark.parametrize("mismatched_alias", [False, True])
+def test_slsa_v02_tag_aliases_must_all_name_the_exact_platform_digest(tmp_path: Path, mismatched_alias: bool) -> None:
+    env = _verifier_environment(tmp_path)
+    temp = Path(env["RUNNER_TEMP"])
+    listing = temp / "attestations.json"
+    listing.write_text(
+        listing.read_text().replace("https://slsa.dev/provenance/v1", "https://slsa.dev/provenance/v0.2")
+    )
+    path = temp / "provenance.json"
+    document = json.loads(path.read_text())
+    document["_type"] = "https://in-toto.io/Statement/v1"
+    document["predicateType"] = "https://slsa.dev/provenance/v0.2"
+    document["subject"].append(
+        {
+            "name": "pkg:docker/dhi/python@3.14-alpine3.24-dev?platform=linux%2Famd64",
+            "digest": {"sha256": ("d" if mismatched_alias else "c") * 64},
+        }
+    )
+    path.write_text(json.dumps(document))
+    result = _run_script(_shell("ci.yml", VERIFY_STEP), env)
+    assert (result.returncode != 0) == mismatched_alias, result.stderr
+    evidence = json.loads((temp / "scout-preview/verification.json").read_text())
+    assert evidence["status"] == ("failed" if mismatched_alias else "verified")
+    if mismatched_alias:
+        assert "does not match the linux/amd64 manifest" in result.stdout
+
+
 def test_no_vex_runs_both_scans_without_a_vex_file(tmp_path: Path) -> None:
     env = _scout_environment(tmp_path, {})
     report = Path(env["RUNNER_TEMP"]) / "scout-preview"

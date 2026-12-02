@@ -346,14 +346,18 @@ jobs:
                 --predicate-type "$predicate" "registry://$base"
               [[ "$verification" != docker-key ]] || provenance=docker-key
               # Retain the in-toto subject; a valid signature for another image
-              # must not authenticate this platform's base.
+              # must not authenticate this platform's base. DHI SLSA v0.2
+              # names multiple tag aliases for the same platform digest.
               jq -se --arg digest "${digest#sha256:}" --arg predicate "$predicate" '
                 length > 0 and all(.[];
                   (._type == "https://in-toto.io/Statement/v0.1" or ._type == "https://in-toto.io/Statement/v1")
                   and .predicateType == $predicate and (.predicate | type == "object")
-                  and (.subject | type == "array" and length == 1)
-                  and .subject[0].digest.sha256 == $digest)
-              ' "$work/provenance.json" >/dev/null
+                  and (.subject | type == "array" and length > 0)
+                  and all(.subject[]; .digest.sha256 == $digest))
+              ' "$work/provenance.json" >/dev/null || {
+                echo "::error::Signed SLSA statement for $base does not match the $PLATFORM manifest or expected schema."
+                exit 1
+              }
             done <<< "$predicates"
             jq --arg ref "$base" --arg digest "$digest" --arg provenance "$provenance" \
               '.bases += [{reference:$ref, manifest_digest:$digest, provenance:$provenance}]' \
