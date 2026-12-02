@@ -216,17 +216,16 @@ jobs:
       - name: Install release-tooling dependencies
         run: uv sync --frozen --no-install-project
 
-      - name: Verify the Dockerfile runtime base
-        if: needs.plan.outputs.is_hardened == 'true'
-        run: uv run python -m scripts.validate_docker_base --dockerfile Dockerfile
-
-      - name: Resolve runtime base for the Scout impact report
+      - name: Validate digest-pinned DHI bases
         id: runtime_base
-        if: needs.plan.outputs.is_hardened == 'true'
-        continue-on-error: true
         run: |
           set -euo pipefail
-          runtime_base="$(uv run python -m scripts.validate_docker_base --print-runtime-base --dockerfile Dockerfile)"
+          uv run python -m scripts.validate_docker_base --print-dhi-bases > "$RUNNER_TEMP/dhi-bases"
+          runtime_base="$(uv run python -c '
+          from pathlib import Path
+          from scripts.validate_docker_base import get_runtime_base
+          print(get_runtime_base(Path("Dockerfile").read_text(), resolve_aliases=True))
+          ')"
           echo "ref=$runtime_base" >> "$GITHUB_OUTPUT"
 
       - name: Resolve image version
@@ -248,13 +247,165 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Install pinned Docker Scout
+        env:
+          SCOUT_CLI_VERSION: "1.29.0"
+          SCOUT_CLI_SHA256_AMD64: 9157cdc9372b478a8cd51dd53f5e9c74a7e34056ea291c65520bf76016fa72f4 # pragma: allowlist secret
+          SCOUT_CLI_SHA256_ARM64: bcb16a65b7266413fea05e9dc352159485609e62a6cbd049207118b0aa7d8611 # pragma: allowlist secret
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/scout-install.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64; checksum="$SCOUT_CLI_SHA256_AMD64" ;;
+            ARM64) arch=arm64; checksum="$SCOUT_CLI_SHA256_ARM64" ;;
+            *) echo "::error::Unsupported Scout runner: $RUNNER_ARCH"; exit 1 ;;
+          esac
+          mkdir -p ~/.docker/cli-plugins
+          cli="docker-scout_${SCOUT_CLI_VERSION}_linux_${arch}.tar.gz"
+          curl --retry 5 --retry-delay 2 --retry-max-time 60 -fsSL -o "$work/$cli" \
+            "https://github.com/docker/scout-cli/releases/download/v${SCOUT_CLI_VERSION}/${cli}"
+          echo "$checksum  $work/$cli" | sha256sum --check --status
+          tar -xzf "$work/$cli" -C ~/.docker/cli-plugins docker-scout
+          chmod +x ~/.docker/cli-plugins/docker-scout
+
       - name: Log in to dhi.io
-        if: needs.plan.outputs.is_hardened == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: dhi.io
           username: ${{ secrets.DOCKER_ORG_USERNAME }}
           password: ${{ secrets.DOCKER_ORG_ACCESS_TOKEN }}
+
+      - name: Verify Docker signatures for DHI bases
+        timeout-minutes: 20
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          RUNTIME_BASE: ${{ steps.runtime_base.outputs.ref }}
+          DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_ORG_USERNAME }}
+          DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_ORG_ACCESS_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/dhi-verify.XXXXXX")"
+          report="$RUNNER_TEMP/scout-preview"
+          export DOCKER_SCOUT_CACHE_DIR="$work/cache"
+          trap 'rm -rf "$work" "$HOME/.docker/scout"' EXIT
+          trap 'echo "::error title=DHI verification failed::Cannot authenticate the pinned DHI bases; the image build is blocked."; echo "DHI verification failed for $PLATFORM; see the verification step." >> "$GITHUB_STEP_SUMMARY"' ERR
+          mkdir -p "$report"
+          rm -f "$report/base.vex.json"
+          jq -n --arg platform "$PLATFORM" --arg runtime "$RUNTIME_BASE" \
+            '{platform:$platform, runtime_base:$runtime, status:"failed", bases:[], vex:{status:"unavailable"}}' \
+            > "$report/verification.json"
+          if [[ -z "$DOCKER_SCOUT_HUB_USER" || -z "$DOCKER_SCOUT_HUB_PASSWORD" ]]; then
+            echo "::error::Docker Hub credentials are required for DHI signature verification."
+            exit 1
+          fi
+          if [[ ! -s "$RUNNER_TEMP/dhi-bases" ]]; then
+            echo "::error::Validated DHI base list is missing or empty."
+            exit 1
+          fi
+
+          # A Rekor lookup failure is not proof of an invalid Docker signature.
+          # Retry against Docker's key, never without signature verification.
+          verify() {
+            local output="$1"; shift
+            verification=rekor
+            rm -f "$output"
+            if docker scout "$@" --verify --output "$output"; then
+              return 0
+            fi
+            rm -f "$output"
+            echo "::warning title=DHI Rekor fallback::Full verification failed for $PLATFORM; retrying with Docker's key and --skip-tlog."
+            verification=docker-key
+            docker scout "$@" --verify --skip-tlog --output "$output"
+          }
+
+          runtime_seen=false
+          while IFS= read -r base; do
+            docker buildx imagetools inspect "$base" --raw > "$work/index.json"
+            digest="$(jq -er --arg platform "$PLATFORM" '
+              [.manifests[] | select((.platform.os + "/" + .platform.architecture) == $platform)]
+              | select(length == 1) | .[0].digest | select(test("^sha256:[0-9a-f]{64}$"))
+            ' "$work/index.json")"
+            repository="${base%@*}"
+            repository="${repository%%:*}"
+            subject="$repository@$digest"
+            docker scout attest list --format json --platform "$PLATFORM" \
+              "registry://$base" > "$work/attestations.json"
+            jq -e 'type == "array" and all(.[];
+              type == "object" and (.predicateType | type == "string") and (.subject | type == "string"))
+            ' "$work/attestations.json" >/dev/null
+            predicates="$(jq -er --arg subject "$subject" '
+              [.[] | select(.predicateType == "https://slsa.dev/provenance/v1"
+                         or .predicateType == "https://slsa.dev/provenance/v0.2")]
+              | select(length > 0 and all(.[]; .subject == $subject))
+              | map(.predicateType) | unique | .[]
+            ' "$work/attestations.json")"
+            provenance=rekor
+            while IFS= read -r predicate; do
+              verify "$work/provenance.json" attest get --platform "$PLATFORM" \
+                --predicate-type "$predicate" "registry://$base"
+              [[ "$verification" != docker-key ]] || provenance=docker-key
+              # Retain the in-toto subject; a valid signature for another image
+              # must not authenticate this platform's base.
+              jq -se --arg digest "${digest#sha256:}" --arg predicate "$predicate" '
+                length > 0 and all(.[];
+                  (._type == "https://in-toto.io/Statement/v0.1" or ._type == "https://in-toto.io/Statement/v1")
+                  and .predicateType == $predicate and (.predicate | type == "object")
+                  and (.subject | type == "array" and length == 1)
+                  and .subject[0].digest.sha256 == $digest)
+              ' "$work/provenance.json" >/dev/null
+            done <<< "$predicates"
+            jq --arg ref "$base" --arg digest "$digest" --arg provenance "$provenance" \
+              '.bases += [{reference:$ref, manifest_digest:$digest, provenance:$provenance}]' \
+              "$report/verification.json" > "$work/result.json"
+            mv "$work/result.json" "$report/verification.json"
+
+            if [[ "$base" == "$RUNTIME_BASE" ]]; then
+              runtime_seen=true
+              vex_count="$(jq -er --arg subject "$subject" '
+                [.[] | select(.predicateType == "https://openvex.dev/ns/v0.2.0")]
+                | select(all(.[]; .subject == $subject)) | length
+              ' "$work/attestations.json")"
+              vex_status=none
+              verification=not-applicable
+              statements=0
+              if (( vex_count > 0 )); then
+                verify "$work/base.vex.json" vex get --platform "$PLATFORM" "registry://$base"
+                # Scout may return a stream of OpenVEX documents.
+                jq -se '
+                  length > 0 and all(.[];
+                    .["@context"] == "https://openvex.dev/ns/v0.2.0"
+                    and (.author | type == "string" and length > 0)
+                    and (.statements | type == "array")
+                    and all(.statements[];
+                      (.vulnerability | type == "object") and (.vulnerability.name | type == "string")
+                      and (.products | type == "array" and length > 0)
+                      and (.status | IN("not_affected","affected","fixed","under_investigation"))))
+                ' "$work/base.vex.json" >/dev/null
+                statements="$(jq -s '[.[].statements | length] | add' "$work/base.vex.json")"
+                cp "$work/base.vex.json" "$report/base.vex.json"
+                vex_status=verified
+              else
+                echo "::notice::The runtime base publishes no OpenVEX for $PLATFORM; no base VEX filtering will be applied."
+              fi
+              jq --arg status "$vex_status" --arg verification "$verification" \
+                --argjson count "$vex_count" --argjson statements "$statements" \
+                '.vex = {status:$status, verification:$verification, attestations:$count, statements:$statements}' \
+                "$report/verification.json" > "$work/result.json"
+              mv "$work/result.json" "$report/verification.json"
+            fi
+          done < "$RUNNER_TEMP/dhi-bases"
+          if [[ "$runtime_seen" != true ]]; then
+            echo "::error::Runtime base was not verified."
+            exit 1
+          fi
+          jq '.status = "verified"' "$report/verification.json" > "$work/result.json"
+          mv "$work/result.json" "$report/verification.json"
+          {
+            echo "## DHI signature verification ($PLATFORM)"
+            jq -r '.bases[] | "- `" + .reference + "`: Docker signature verified; Rekor mode: " + .provenance' "$report/verification.json"
+            jq -r '.vex | "Runtime VEX: " + .status + "; attestations: " + (.attestations|tostring) + "; statements: " + (.statements|tostring) + "; Rekor mode: " + .verification' "$report/verification.json"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build image archive
         # OCI retains BuildKit's platform-bound attestations; the Docker
@@ -284,9 +435,6 @@ jobs:
         continue-on-error: true
         timeout-minutes: 10
         env:
-          SCOUT_CLI_VERSION: "1.29.0"
-          SCOUT_CLI_SHA256_AMD64: 9157cdc9372b478a8cd51dd53f5e9c74a7e34056ea291c65520bf76016fa72f4 # pragma: allowlist secret
-          SCOUT_CLI_SHA256_ARM64: bcb16a65b7266413fea05e9dc352159485609e62a6cbd049207118b0aa7d8611 # pragma: allowlist secret
           COMPARE_BETA: ${{ matrix.slug == 'linux-amd64' && needs.plan.outputs.is_hardened == 'true' }}
           PUBLISHED_IMAGE: openbanking/conformance-suite-v2:2.0.0-beta-latest
           RUNTIME_BASE: ${{ steps.runtime_base.outputs.ref }}
@@ -313,39 +461,38 @@ jobs:
             fi
             exit 0
           fi
-          case "$RUNNER_ARCH" in
-            X64) arch=amd64; checksum="$SCOUT_CLI_SHA256_AMD64" ;;
-            ARM64) arch=arm64; checksum="$SCOUT_CLI_SHA256_ARM64" ;;
-            *) echo "::warning::Unsupported Scout runner: $RUNNER_ARCH"; exit 1 ;;
-          esac
-
           rm -rf "$work"
-          mkdir -p "$work/oci" ~/.docker/cli-plugins
-          cli="docker-scout_${SCOUT_CLI_VERSION}_linux_${arch}.tar.gz"
-          curl --retry 5 --retry-delay 2 --retry-max-time 60 -fsSL -o "$work/$cli" \
-            "https://github.com/docker/scout-cli/releases/download/v${SCOUT_CLI_VERSION}/${cli}"
-          echo "$checksum  $work/$cli" | sha256sum --check --status
-          tar -xzf "$work/$cli" -C ~/.docker/cli-plugins docker-scout
-          chmod +x ~/.docker/cli-plugins/docker-scout
+          mkdir -p "$work/oci"
 
           # The archive is an OCI layout. oci-dir:// keeps BuildKit's
           # provenance and SBOM visible to Scout, as on Docker Hub.
           tar -xf "$ARCHIVE" -C "$work/oci"
 
           if [[ "$PR_SCOUT_PREVIEW" == "true" ]]; then
-            if ! docker scout vex get --verify --platform "$PLATFORM" \
-                --output "$work/base.vex.json" "registry://$RUNTIME_BASE" \
-                || [[ ! -s "$work/base.vex.json" ]]; then
-              echo "::warning title=Scout preview unavailable::Could not retrieve and verify the signed runtime-base VEX for $PLATFORM."
-              touch "$report/vex-unavailable"
+            if ! jq -e '.status == "verified" and (.vex.status == "verified" or .vex.status == "none")' \
+                "$report/verification.json" >/dev/null; then
+              echo "::warning title=Scout preview unavailable::DHI verification evidence is unavailable."
             else
-              if docker scout cves "oci-dir://$work/oci" --platform "$PLATFORM" \
-                  --vex-location "$work/base.vex.json" \
-                  --format gitlab --output "$work/cves.json"; then
-                mv "$work/cves.json" "$report/cves.json"
-              else
-                echo "::warning::Docker Scout could not scan the $PLATFORM image."
+              # Disable all VEX authors for the raw baseline, including any
+              # registry-side assessments discovered by Scout.
+              vex_args=(--vex-author '^$')
+              if [[ "$(jq -r '.vex.status' "$report/verification.json")" == verified ]]; then
+                vex_args=(--only-vex-affected --vex-location "$report/base.vex.json")
               fi
+              for scan in raw filtered; do
+                args=(--only-vex-affected=false --vex-author '^$')
+                output=cves-raw.json
+                if [[ "$scan" == filtered ]]; then
+                  args=("${vex_args[@]}")
+                  output=cves.json
+                fi
+                if docker scout cves "oci-dir://$work/oci" --platform "$PLATFORM" \
+                    "${args[@]}" --format gitlab --output "$work/$output"; then
+                  mv "$work/$output" "$report/$output"
+                else
+                  echo "::warning::Docker Scout could not produce the $scan report for $PLATFORM."
+                fi
+              done
             fi
           fi
           if [[ "$COMPARE_BETA" != "true" ]]; then
@@ -438,19 +585,20 @@ jobs:
       - name: Log out of dhi.io before running repository scripts
         # login-action leaves the credential in ~/.docker/config.json until
         # post-job cleanup; remove it before any branch-controlled code runs.
-        if: always() && needs.plan.outputs.is_hardened == 'true'
+        if: always()
         run: docker logout dhi.io
 
       - name: Upload PR Scout report
-        if: env.PR_SCOUT_PREVIEW == 'true'
+        if: always() && env.PR_SCOUT_PREVIEW == 'true'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scout-preview-${{ matrix.slug }}
           path: |
             ${{ runner.temp }}/scout-preview/cves.json
+            ${{ runner.temp }}/scout-preview/cves-raw.json
+            ${{ runner.temp }}/scout-preview/verification.json
             ${{ runner.temp }}/scout-preview/no-credentials
-            ${{ runner.temp }}/scout-preview/vex-unavailable
           retention-days: 7
           overwrite: true
 
@@ -526,6 +674,9 @@ jobs:
     if: ${{ !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'main' }}
     runs-on: ubuntu-latest
     continue-on-error: true
+    permissions:
+      contents: read
+      checks: write
     steps:
       - name: Download PR Scout reports
         continue-on-error: true
@@ -535,60 +686,141 @@ jobs:
           path: reports
 
       - name: View vulnerability report (packages and CVEs)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          scanned=()
-          {
-            echo '## Docker Scout preview'
-            echo
-            echo "Final runtime images for PR merge commit \`$GITHUB_SHA\`. Findings are informational, not a merge gate."
-            echo
-            echo '| Platform | Critical | High | Medium | Low | Unspecified | Result |'
-            echo '| --- | ---: | ---: | ---: | ---: | ---: | --- |'
-            for arch in amd64 arm64; do
-              dir="reports/scout-preview-linux-$arch"
-              # GitLab-format Scout reports contain one entry per affected package/advisory.
-              # Only a complete, successful report with a known schema may produce zeros.
-              if [[ -f "$dir/cves.json" ]] && counts="$(jq -er '
-                select(.scan.status == "success") | .vulnerabilities | select(type == "array")
-                | map(.severity) as $found | ["Critical","High","Medium","Low","Unknown"] as $levels
-                | select(($found - $levels) == [])
-                | [$levels[] as $s | $found | map(select(. == $s)) | length] | join(" | ")
-              ' "$dir/cves.json")" && [[ -n "$counts" ]]; then
-                scanned+=("$arch")
-                echo "| linux/$arch | $counts | Scanned |"
-              elif [[ -f "$dir/no-credentials" ]]; then
-                echo "| linux/$arch | - | - | - | - | - | Unavailable: no Docker Hub credentials |"
-              elif [[ -f "$dir/vex-unavailable" ]]; then
-                echo "| linux/$arch | - | - | - | - | - | Unavailable: signed runtime-base VEX could not be verified |"
-              else
-                echo "| linux/$arch | - | - | - | - | - | Unavailable: see the Image job |"
-              fi
-            done
-            echo
-            echo 'These are package/advisory findings in the PR build. Docker Hub can apply registry-side VEX assessments after publication, so its counts may differ.'
-            echo
-            echo "Expand **View vulnerability report (packages and CVEs)** in the **Docker Scout preview** job for details, or download the \`scout-preview-linux-*\` [JSON artifacts]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 <<'PY'
+          import html
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          levels = ["Critical", "High", "Medium", "Low", "Unknown"]
+          modes = {"rekor": "Docker key + Rekor", "docker-key": "Docker key; Rekor skipped (fallback)"}
+          sha = os.environ["PR_HEAD_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise ValueError("Invalid PR head SHA")
+          run_url = f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
+          summary = [
+              "## Docker Scout vulnerabilities", "",
+              f'PR head `{sha}`; images built from PR merge commit `{os.environ["GITHUB_SHA"]}`.',
+              "Advisory only, not a merge or publication gate. Counts are package/advisory pairs.", "",
+              "| Platform | Report | Critical | High | Medium | Low | Unspecified |",
+              "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+          ]
+          title, details, statuses = [], [], []
+          conclusion = "success"
+
+          def read(path):
+              return json.loads(path.read_text())
+
+          def counts(report):
+              if not isinstance(report, dict) or report.get("scan", {}).get("status") != "success":
+                  raise ValueError("Unsuccessful scan")
+              vulnerabilities = report["vulnerabilities"]
+              if not isinstance(vulnerabilities, list) or not all(
+                  isinstance(v, dict) and v.get("severity") in levels for v in vulnerabilities
+              ):
+                  raise ValueError("Unknown report schema")
+              return [sum(v["severity"] == level for v in vulnerabilities) for level in levels]
+
+          def clean(value):
+              # Artifact strings are untrusted: no control characters, HTML,
+              # Markdown fences or unbounded fields in the API presentation.
+              return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value))[:200]
+
+          for arch in ("amd64", "arm64"):
+              platform = f"linux/{arch}"
+              directory = Path(f"reports/scout-preview-linux-{arch}")
+              try:
+                  evidence = read(directory / "verification.json")
+                  if evidence["status"] != "verified" or evidence["platform"] != platform:
+                      raise ValueError("DHI verification unavailable")
+                  bases = evidence["bases"]
+                  vex = evidence["vex"]
+                  if not isinstance(bases, list) or not bases or not all(b["provenance"] in modes for b in bases):
+                      raise ValueError("Invalid provenance status")
+                  if vex["status"] not in ("verified", "none") or type(vex["attestations"]) is not int:
+                      raise ValueError("Invalid VEX status")
+                  if vex["status"] == "verified":
+                      if vex["verification"] not in modes or vex["attestations"] < 1:
+                          raise ValueError("Invalid VEX verification")
+                      vex_status = f'{vex["attestations"]} VEX attestation(s), {modes[vex["verification"]]}'
+                  else:
+                      if vex["attestations"] != 0 or vex["verification"] != "not-applicable":
+                          raise ValueError("Invalid absent VEX status")
+                      vex_status = "No runtime VEX published; no base VEX filtering"
+                  raw = counts(read(directory / "cves-raw.json"))
+                  filtered_report = read(directory / "cves.json")
+                  filtered = counts(filtered_report)
+                  suppressed = [r - f for r, f in zip(raw, filtered)]
+                  if min(suppressed) < 0:
+                      raise ValueError("Inconsistent raw and filtered snapshots")
+              except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                  conclusion = "neutral"
+                  title.append(f"{arch}: unavailable")
+                  summary.append(f"| {platform} | Unavailable | - | - | - | - | - |")
+                  statuses.append(f"**{platform}:** report or DHI verification unavailable; see the Image job.")
+                  continue
+
+              for label, values in (("VEX-filtered", filtered), ("Raw", raw), ("Suppressed (raw - filtered)", suppressed)):
+                  summary.append(f'| {platform} | {label} | ' + " | ".join(map(str, values)) + " |")
+              title.append(f'{arch}: ' + " ".join(f"{n}{s}" for n, s in zip(filtered, "CHMLU")))
+              if filtered[0] or filtered[1]:
+                  conclusion = "neutral"
+              provenance = "; ".join(f'base {i}: {modes[b["provenance"]]}' for i, b in enumerate(bases, 1))
+              statuses.append(f"**{platform}:** {provenance}. Runtime VEX: {vex_status}.")
+              details.append(f"\nPackage findings for {platform}")
+              vulnerabilities = filtered_report["vulnerabilities"]
+              if not vulnerabilities:
+                  details.append("No findings.")
+              else:
+                  details.append("Severity\tAdvisory\tPackage\tInstalled version")
+                  for v in sorted(vulnerabilities, key=lambda v: levels.index(v["severity"])):
+                      identifiers = v.get("identifiers")
+                      advisory = identifiers[0].get("value") if isinstance(identifiers, list) and identifiers and isinstance(identifiers[0], dict) else v.get("cve")
+                      location = v.get("location")
+                      dependency = location.get("dependency", {}) if isinstance(location, dict) else {}
+                      dependency = dependency if isinstance(dependency, dict) else {}
+                      package = dependency.get("package", {})
+                      name = package.get("name") if isinstance(package, dict) else None
+                      details.append("\t".join(clean(x if x is not None else "Not reported") for x in
+                                              (v["severity"], advisory, name, dependency.get("version"))))
+          summary += ["", *statuses, "",
+                      "Rekor fallback still verifies Docker's signature. Critical/High findings or unavailable reports conclude neutral; otherwise success.",
+                      f"[Full raw/filtered JSON and verification artifacts (7 days)]({run_url}).",
+                      "Scout advisories and VEX can change after this snapshot."]
+          summary = "\n".join(summary) + "\n"
+          findings = "\n".join(details) + "\n"
+          text = html.escape(findings).replace("`", "&#96;")
+          if len(text.encode("utf-8")) > 60000:
+              text = text.encode("utf-8")[:59000].decode("utf-8", errors="ignore") + "\n[Truncated; download JSON artifacts for all findings.]"
+          payload = {
+              "name": "Docker Scout vulnerabilities", "head_sha": sha,
+              "status": "completed", "conclusion": conclusion, "details_url": run_url,
+              "output": {"title": " | ".join(title), "summary": summary, "text": "<pre>" + text + "</pre>"},
+          }
+          Path("scout-check.json").write_text(json.dumps(payload))
+          Path("scout-findings.txt").write_text(findings)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+              output.write(summary)
+          PY
           cat "$GITHUB_STEP_SUMMARY"
-          if (( ${#scanned[@]} == 0 )); then exit 0; fi
 
           # Package and advisory text comes from the PR image, not the workflow.
           marker="$(uuidgen)"
           echo "::stop-commands::$marker"
-          for arch in "${scanned[@]}"; do
-            printf '\nPackage findings for linux/%s\n' "$arch"
-            jq -r '
-              .vulnerabilities | if length == 0 then "No findings." else
-                (["Severity", "Advisory", "Package", "Installed version"],
-                 (sort_by(.severity as $s | ["Critical","High","Medium","Low","Unknown"] | index($s))[]
-                  | [.severity, (.identifiers[0].value // .cve // "Not reported"),
-                     (.location.dependency.package.name // "Not reported"),
-                     (.location.dependency.version // "Not reported")])) | @tsv
-              end
-            ' "reports/scout-preview-linux-$arch/cves.json"
-          done
+          cat scout-findings.txt
           echo "::$marker::"
+          # Fork and Dependabot tokens can remain read-only despite the job's
+          # permission request. The summary/artifacts remain available.
+          if ! gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" \
+              --input scout-check.json >/dev/null 2>&1; then
+            echo "::warning title=Scout check not published::Check-run API unavailable (the token may be read-only); see the job summary and artifacts. CI is not blocked."
+          fi
 
   candidate-manifest:
     name: Assemble promotion manifest

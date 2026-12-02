@@ -150,3 +150,44 @@ def test_promotion_run_blocks_do_not_interpolate_dynamic_github_context() -> Non
         )
         for block in blocks:
             assert not re.search(r"\$\{\{\s*(?:steps\.[\w-]+\.outputs\.|inputs\.|github\.event\.|needs\.)", block)
+
+
+def test_dhi_policy_and_signature_verification_block_every_platform_before_build() -> None:
+    ci = (WORKFLOWS / "ci.yml").read_text()
+    image = ci.split("\n  image:\n", 1)[1].split("\n  scout-preview:\n", 1)[0]
+    assert "platform: linux/amd64" in image and "platform: linux/arm64" in image
+    names = (
+        "Validate digest-pinned DHI bases",
+        "Install pinned Docker Scout",
+        "Verify Docker signatures for DHI bases",
+        "Build image archive",
+    )
+    positions = [image.index(f"      - name: {name}\n") for name in names]
+    assert positions == sorted(positions)
+    for name in names[:3]:
+        step = image.split(f"      - name: {name}\n", 1)[1].split("      - name:", 1)[0]
+        assert "continue-on-error" not in step
+        assert "        if:" not in step
+    verify = image.split("      - name: Verify Docker signatures for DHI bases\n", 1)[1].split("      - name:", 1)[0]
+    assert 'done < "$RUNNER_TEMP/dhi-bases"' in verify
+    assert "--verify --skip-tlog" in verify
+    report = image.split("      - name: Report Docker Scout findings\n", 1)[1].split("      - name:", 1)[0]
+    assert "continue-on-error: true" in report
+    assert "curl " not in report and "scout vex get" not in report
+    upload = image.split("      - name: Upload PR Scout report\n", 1)[1].split("      - name:", 1)[0]
+    assert "if: always() && env.PR_SCOUT_PREVIEW == 'true'" in upload
+    assert "/cves-raw.json" in upload and "/cves.json" in upload and "/verification.json" in upload
+
+
+def test_scout_check_has_only_job_scoped_write_permission_and_pr_head_sha() -> None:
+    ci = (WORKFLOWS / "ci.yml").read_text()
+    before, remaining = ci.split("\n  scout-preview:\n", 1)
+    preview, after = remaining.split("\n  candidate-manifest:\n", 1)
+    assert "checks: write" not in before + after
+    assert "      checks: write\n" in preview
+    assert "    continue-on-error: true\n" in preview
+    assert "github.event_name == 'pull_request'" in preview
+    assert "PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}" in preview
+    assert "pull_request_target" not in ci
+    assert "actions/checkout" not in preview
+    assert "::stop-commands::" in preview and 'echo "::$marker::"' in preview

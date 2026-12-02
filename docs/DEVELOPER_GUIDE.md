@@ -43,13 +43,25 @@ or design choice has been implemented.
 - Docker for container builds; authenticate with `docker login dhi.io` before
   pulling the Docker Hardened Image bases
 
-Docker builds currently use digest-pinned Alpine Docker Hardened Images for
-amd64 and arm64, but CI accepts any base image that builds and passes its
-checks; see [CI/CD strategy §11](CICD_STRATEGY.md#11-docker-hardened-images)
-before changing it. The builder installs locked binary wheels, without source
+Docker builds use digest-pinned Alpine Docker Hardened Images for amd64 and
+arm64. Every external `FROM` must be a digest-pinned `dhi.io` image; tags and
+distributions are unrestricted, and `COPY --from` references are out of scope.
+Both platform Image jobs verify Docker-signed SLSA provenance and any runtime
+VEX before build. They prefer full Rekor verification and warn before retrying
+with `--verify --skip-tlog`, which still requires Docker's signature. No
+published VEX is allowed; an invalid signature is not.
+Run `uv run python -m scripts.validate_docker_base --print-dhi-bases` to check
+the policy locally. See [CI/CD strategy §11](CICD_STRATEGY.md#11-docker-hardened-images)
+before changing bases. The builder installs locked binary wheels, without source
 builds. The runtime ships without a shell or pip and runs as UID/GID `65532`;
 per-platform CI smoke tests verify these properties, check that the native
 wheels load on the runtime's libc, and log the Python OpenSSL version.
+
+The non-required **Docker Scout vulnerabilities** PR check shows VEX-filtered
+per-platform counts in its title and raw/suppressed counts and verification
+status in its details. Critical/High findings or unavailable reports are
+neutral, not failures. Read-only tokens may prevent publishing the check;
+the **Docker Scout preview** job summary and JSON artifacts remain available.
 
 ## Getting started
 

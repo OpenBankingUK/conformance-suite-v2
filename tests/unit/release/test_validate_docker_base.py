@@ -7,7 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from scripts.validate_docker_base import DockerBaseError, get_runtime_base, main
+from scripts.validate_docker_base import (
+    DockerBaseError,
+    get_base_images,
+    get_runtime_base,
+    main,
+    require_pinned_dhi_bases,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -23,7 +29,7 @@ pytestmark = pytest.mark.unit
     ],
 )
 def test_any_runtime_base_reference_is_returned_unchanged(runtime_base: str) -> None:
-    """The base image can change: only the build, smoke tests and scans judge it, not its name."""
+    """The legacy reader is not a policy gate; release tooling retains its original behaviour."""
     dockerfile = f"FROM python:3.14-dev AS builder\nFROM {runtime_base} AS runtime\n"
 
     assert get_runtime_base(dockerfile) == runtime_base
@@ -84,3 +90,66 @@ def test_cli_reports_a_missing_build_stage_as_an_error(tmp_path: Path, capsys: p
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == "error: Dockerfile has no FROM instruction.\n"
+
+
+def test_external_bases_are_ordered_unique_and_skip_prior_stage_aliases() -> None:
+    first = "dhi.io/team/python:dev@sha256:" + "a" * 64
+    last = "dhi.io/python@sha256:" + "B" * 64
+    dockerfile = (
+        f"# FROM scratch\nFROM --platform=$BUILDPLATFORM {first} AS build\n"
+        f"FROM BUILD AS copy\nFROM {last}\nFROM {first} AS repeated\n"
+        "FROM copy AS runtime\nCOPY --from=docker.io/astral/uv:latest /uv /uv\n"
+    )
+    bases = get_base_images(dockerfile)
+    require_pinned_dhi_bases(bases)
+    assert bases == [first, last]
+    assert get_runtime_base(dockerfile) == "copy"
+    assert get_runtime_base(dockerfile, resolve_aliases=True) == first
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "python:3.14",
+        "scratch",
+        "$BASE",
+        "${REGISTRY}/python@sha256:" + "a" * 64,
+        "dhi.io/python:3.14",
+        "dhi.io.evil/python@sha256:" + "a" * 64,
+        "evil/dhi.io/python@sha256:" + "a" * 64,
+        "dhi.io:443/python@sha256:" + "a" * 64,
+        "dhi.io/python@sha256:" + "a" * 63,
+        "dhi.io/python@sha256:" + "g" * 64,
+        "dhi.io/python@sha512:" + "a" * 64,
+        "dhi.io/python@sha256:" + "a" * 64 + "/extra",
+        "later",
+    ],
+)
+def test_policy_rejects_nonliteral_unpinned_or_non_dhi_bases(base: str) -> None:
+    with pytest.raises(DockerBaseError, match="digest-pinned dhi.io"):
+        require_pinned_dhi_bases(get_base_images(f"FROM {base}\nFROM dhi.io/python@sha256:{'a' * 64} AS later\n"))
+
+
+@pytest.mark.parametrize("dockerfile", ["", "# FROM scratch\n", "FROM base AS malformed extra\n"])
+def test_policy_rejects_missing_or_unsupported_stages(dockerfile: str) -> None:
+    with pytest.raises(DockerBaseError):
+        require_pinned_dhi_bases(get_base_images(dockerfile))
+
+
+def test_cli_policy_does_not_print_partial_results_on_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.stdin", StringIO(f"FROM dhi.io/python@sha256:{'a' * 64}\nFROM scratch\n"))
+    assert main(["--stdin", "--print-dhi-bases"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "digest-pinned dhi.io" in captured.err
+
+
+def test_cli_policy_prints_each_external_base_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = "dhi.io/python:3.15-alpine@sha256:" + "a" * 64
+    monkeypatch.setattr("sys.stdin", StringIO(f"FROM {base} AS build\nFROM build\n"))
+    assert main(["--stdin", "--print-dhi-bases"]) == 0
+    assert capsys.readouterr().out == base + "\n"

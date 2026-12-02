@@ -194,11 +194,12 @@ Neither scanner is invoked or awaited again by the release workflows.
 | GitHub CodeQL | GitHub default setup | Required CodeQL results on main; historical branch rules remain unchanged |
 | Secret scanning and Ruff security lint | `make check` in CI | Part of the required `Check` job |
 | Image contract and evidence | Both platform builds and publication | Exact tested artifact, digest, platform and source identity |
-| Docker Scout preview | PRs into `main`, both final runtime images | Informational only; no findings threshold |
+| DHI base policy and Docker signatures | Both platform Image jobs, before build | Blocking: all FROM bases pinned to `dhi.io`, SLSA provenance and any runtime VEX verified |
+| Docker Scout vulnerabilities | PRs into `main`, both final runtime images | Advisory: neutral for Critical/High or unavailable reports, success otherwise; not required |
 | Docker Scout impact summary | `Image (linux/amd64)` on every hardened build | Informational job summary only; never blocks (see below) |
 
-The blocking custom Docker Scout, Snyk Container and pip-audit pipeline, signed DHI
-provenance/VEX assessment, persistent exception policy, promotion rescans and
+The blocking vulnerability-threshold Docker Scout, Snyk Container and pip-audit
+pipeline, DHI risk approvals, persistent exception policy, promotion rescans and
 scheduled vulnerability-issue sync are removed. There are no candidate-bound
 security approvals or manual release-publishing approvals.
 
@@ -213,8 +214,9 @@ same-repository push CI run, its exact workflow identity, source SHA/branch and
 candidate artifacts. It executes only release tooling from `main`, never
 candidate code with publishing credentials. Archive checksums, BuildKit
 provenance/SBOM identity and release metadata are still validated; these are
-integrity checks, not vulnerability assessments. The base image's registry, tag,
-digest and distribution are deliberately not validated (see
+integrity checks, not vulnerability assessments. Both Image jobs additionally
+require digest-pinned DHI FROM bases and valid Docker signatures before building.
+Tags and distributions are unrestricted within DHI (see
 [Section 11](#11-docker-hardened-images)).
 
 Keep the hardened runtime profile (non-root UID/GID `65532`, no shell, no pip),
@@ -237,23 +239,36 @@ unchanged findings over time: Scout advisories, package matching and VEX
 assessments can evolve independently of the image digest. A DHI digest update
 can also change the shipped base contents and findings.
 
-On a PR into `main`, open **Docker Scout preview** from the PR checks, then
-expand **View vulnerability report (packages and CVEs)**. The job log lists
-severity totals and affected packages, installed versions and advisories for
-each final image (`linux/amd64` and `linux/arm64`); no download is needed.
-The workflow run's **Summary** also shows the totals. Each row counts affected
+On a PR into `main`, open the non-required **Docker Scout vulnerabilities** check.
+Its title shows VEX-filtered severity totals for each final image
+(`linux/amd64` and `linux/arm64`). Details show raw, filtered and suppressed
+(raw minus filtered) counts, Docker-signature/Rekor status, runtime VEX status,
+and sanitized package findings. The **Docker Scout preview** job's
+**View vulnerability report (packages and CVEs)** step also logs findings, with
+workflow-command interpretation disabled around package/advisory text.
+The workflow run's **Summary** shows the same totals. Each row counts affected
 package/advisory pairs on that platform, not distinct CVE IDs across packages
 or platforms.
 The check scans the PR merge build's attested OCI archives without pushing an
-image, applying Docker's signature-verified, platform-specific VEX for the
-exact pinned DHI runtime base. Download `scout-preview-linux-amd64` or
+image. It runs separate raw (VEX disabled) and filtered scans, applying Docker's
+signature-verified, platform-specific VEX for the exact pinned DHI runtime base.
+A base that publishes no VEX is explicitly reported and scanned without base
+VEX filtering. Download `scout-preview-linux-amd64` or
 `scout-preview-linux-arm64` from the workflow run's artifacts for the full
-Scout JSON, including packages and CVEs (retained seven days). **Unavailable**
-means the build, credentials, signed base VEX or report was unavailable, not
-that there were zero findings. The scan is a snapshot: Scout's CLI, advisory
+`cves-raw.json`, filtered `cves.json`, and `verification.json` (retained seven
+days). **Unavailable** means the build, credentials, verification evidence or
+report was unavailable, not that there were zero findings. Malformed or
+inconsistent snapshots are also unavailable. The scan is a snapshot: Scout's CLI, advisory
 database, or base VEX may change, and the published image may therefore show
-different results later. Neither findings nor a missing report block the PR
-or promotion.
+different results later. Critical/High findings or any unavailable platform
+conclude **neutral**; complete reports without Critical/High conclude **success**.
+Neither vulnerability findings nor a missing scan report block the PR or
+promotion. DHI policy/signature failures still block the Image jobs.
+
+Only the `scout-preview` job requests `checks: write`; it posts the check against
+the **PR head SHA**, while clearly identifying the merge commit actually built.
+Fork/Dependabot tokens may remain read-only: a rejected Checks API request emits
+a warning, not a job failure, and the summary/artifacts remain available.
 
 For the delta rather than the totals, the `Image (linux/amd64)` job also adds
 a **Docker Scout impact** summary for every hardened build. It compares the
@@ -261,8 +276,10 @@ candidate with the published `2.0.0-beta-latest` and reports whether the runtime
 base digest differs. The PR preview does not need that baseline to succeed.
 The step uses the read-only Docker Hub credentials already used for DHI
 pulls, runs a checksum-pinned Scout CLI
-rather than repository code, never pushes, and is skipped with a notice when
-the credentials are unavailable. Scout reports DHI findings that Docker's own
+rather than repository code and never pushes. The CLI installation and DHI
+signature verification are blocking; the comparison and CVE reporting remain
+informational. Missing pull/verification credentials block Image builds.
+Scout reports DHI findings that Docker's own
 VEX statements mark as not affecting the base; see
 [Docker Scout VEX statements](IMAGE_SECURITY_APPROVALS.md#docker-scout-vex-statements).
 
@@ -311,12 +328,12 @@ there. Without the read-only registry credentials, Dependabot image builds
 fail closed. `.github/dependabot.yml` updates `uv.lock`, Dockerfile base-image
 digests and GitHub Actions on the default branch, main. Its single Docker
 entry groups the `dhi.io/python` builder and runtime references so Dependabot
-proposes the pair together for review each day. CI does not allow-list the base
-image: a Dockerfile change is accepted when the image builds, passes the smoke
-tests and passes the other PR checks, whatever its registry, tag, digest or
-distribution. No advance allowlist update or security-risk approval is required
-for new base images or digests; see [Section 11](#11-docker-hardened-images) for
-what to keep when changing the base image.
+proposes the pair together for review each day. Every external FROM base must
+be a digest-pinned `dhi.io` reference with verifiable Docker-signed provenance;
+any published runtime VEX must also verify. No tag/distribution/digest allowlist
+or security-risk approval is required for new DHI bases. The image must still
+build, pass smoke tests and pass the other PR checks; see
+[Section 11](#11-docker-hardened-images).
 
 There are currently no repository-level variables required by CI: the
 supported pytest suite is fully offline and does not target a live model bank
@@ -757,19 +774,39 @@ Before a new team member can contribute, the following must be completed by a re
 
 ## 11. Docker Hardened Images
 
-The project currently uses **Docker Hardened Images (DHI)** as its base image, but the pipeline does not require them. CI treats the last `FROM` instruction in the Dockerfile as the runtime base and never checks its registry, tag, digest or distribution.
+Every external Dockerfile `FROM` base must be a **Docker Hardened Image (DHI)**
+at `dhi.io/<repo>[:<tag>]@sha256:<64 hex digits>`. CI checks all stages, not just
+the runtime, de-duplicates references and resolves prior stage aliases.
+Other/look-alike registries, unpinned references, ARG-based references and
+`scratch` fail policy validation. `COPY --from` images are outside this policy.
+`scripts.validate_docker_base --print-dhi-bases` enforces it; the default and
+`--print-runtime-base` reader modes retain their permissive release-tooling behaviour.
 
 The Dockerfile must use a multi-stage build: all package installation and build steps happen in a build stage; the final runtime stage is minimal with no shell or package manager. The application runs as a non-root user (UID 65532) and must bind to port 1025 or above.
 
 ### Changing the base image
 
-Edit the `FROM` lines in the `Dockerfile`; a Dependabot digest bump is the same kind of change. The new base is accepted when the image builds, both per-platform smoke tests pass, and the Snyk and CodeQL checks and review pass. No script or allowlist change is needed. When choosing a base:
+Edit the `FROM` lines in the `Dockerfile`; a Dependabot digest bump is the same
+kind of change. Both platform Image jobs validate the policy, install the
+checksum-pinned Scout CLI and verify Docker-signed SLSA provenance for every
+base before building. The signed subject digest must match the pinned index's
+platform manifest. The new image must also build, pass smoke tests, and pass
+Snyk, CodeQL and review. No tag/distribution allowlist update is needed.
+
+Verification first attempts full Rekor verification. If it fails, CI warns and
+retries with `--verify --skip-tlog`: Docker-key verification remains mandatory.
+[Docker documents](https://docs.docker.com/dhi/how-to/verify/#handle-missing-transparency-log-entries)
+that DHI attestations may lack public Rekor entries. A failed Docker signature,
+missing provenance, subject mismatch, malformed attestation or unavailable
+credentials blocks the build. Verification modes and VEX counts are recorded
+in JSON and the job summary; private Scout cache/auth state is cleaned up.
+When choosing a base:
 
 - **Runtime contract:** the final stage must stay `USER 65532:65532` and keep the `docker/entrypoint.py` ENTRYPOINT/CMD. The smoke test runs the image with a read-only root filesystem and requires no shell and no pip. It asserts behaviour, never OS names or package names.
 - **Same libc:** the builder and runtime must share a libc. `uv sync --frozen --no-dev --no-install-project --no-build` installs locked binary wheels only, and the smoke test imports the native ones (such as `cryptography` and `uvloop`) in the runtime image.
-- **Pinning:** prefer `tag@sha256:<digest>` for reproducible builds. This is a recommendation, not a check. Dependabot only updates `dhi.io/python` references (`.github/dependabot.yml`).
-- **Registry access:** CI logs in to `dhi.io` only. A base from another private registry needs its own login step in `.github/workflows/ci.yml`.
-- **Docker Scout:** the informational preview applies the runtime base's signed VEX. If that cannot be retrieved and verified, for example because the base publishes none, the preview reports "Unavailable" and never blocks the build.
+- **Pinning:** a SHA-256 digest is mandatory; use the multi-platform index digest covering amd64 and arm64. Tags and distributions can change within DHI. Dependabot updates `dhi.io/python` references (`.github/dependabot.yml`).
+- **Registry access:** CI authenticates to `dhi.io` using read-only credentials in Actions and Dependabot scopes.
+- **Runtime VEX:** no published VEX is allowed and reported explicitly. If VEX is published, retrieval, Docker-signature verification and document validation must succeed before build. The advisory filtered scan reuses that verified VEX; CVE counts themselves never block.
 
 ---
 
