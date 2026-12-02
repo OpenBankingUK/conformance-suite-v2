@@ -38,7 +38,9 @@ not the same as failing to retrieve or verify a published document.
 For PRs into `main`, open **Docker Scout vulnerabilities**. Its title contains
 VEX-filtered counts for both final runtime images. Details include raw and
 filtered counts from separate scans, suppressed counts (raw minus filtered),
-VEX/Rekor status and sanitized package findings. Any Critical/High finding or
+VEX/Rekor status and sanitized package findings. Counts come from Docker Scout's
+own indexing of the PR image; the scan-only OCI layout excludes BuildKit's
+attestation manifests and SBOM. Any Critical/High finding or
 unavailable platform report yields **neutral**; otherwise **success**. Unknown
 schemas or incomplete scans never produce zero counts. Download raw/filtered
 JSON and verification artifacts, retained seven days, for full evidence.

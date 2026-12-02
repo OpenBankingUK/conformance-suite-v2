@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   VEX-filtered severity counts in its title, raw and suppressed counts,
   Docker-signature/Rekor status and package findings in its details. Critical,
   High or unavailable reports conclude neutral; other complete reports succeed.
-  Read-only tokens warn without failing the reporting job.
+  Read-only tokens warn without failing the reporting job. Build the reports
+  from Docker Scout's own indexing of the PR image, excluding BuildKit
+  attestation manifests and SBOM from the scan-only OCI layout.
 - Require every external Dockerfile `FROM` base to be a digest-pinned `dhi.io`
   image. Both platform Image jobs verify Docker-signed SLSA provenance and any
   runtime VEX before build, preferring full Rekor verification and warning

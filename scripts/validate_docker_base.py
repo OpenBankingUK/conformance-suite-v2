@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 _FROM_PATTERN = re.compile(r"^\s*FROM\s+(.+?)\s*$", re.IGNORECASE)
+_INSTRUCTION_PATTERN = re.compile(r"^\s*(RUN|COPY|ADD)\b", re.IGNORECASE)
 _DHI_PATTERN = re.compile(
     r"dhi\.io/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
     r"(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*"
@@ -21,12 +22,89 @@ _DHI_PATTERN = re.compile(
 )
 
 
+def _heredoc_markers(instruction: str) -> list[tuple[str, bool]]:
+    """Return Dockerfile heredoc delimiters declared by an instruction."""
+    markers: list[tuple[str, bool]] = []
+    quote: str | None = None
+    escaped = False
+    index = 0
+    while index < len(instruction):
+        char = instruction[index]
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote is not None:
+            if char == quote:
+                quote = None
+        elif char in {"'", '"'}:
+            quote = char
+        elif char == "#" and (index == 0 or instruction[index - 1].isspace()):
+            break
+        elif instruction.startswith("<<", index) and not instruction.startswith("<<<", index):
+            index += 2
+            strip_tabs = index < len(instruction) and instruction[index] == "-"
+            if strip_tabs:
+                index += 1
+            while index < len(instruction) and instruction[index].isspace():
+                index += 1
+            if index >= len(instruction):
+                break
+            delimiter_quote = instruction[index] if instruction[index] in {"'", '"'} else None
+            if delimiter_quote is not None:
+                index += 1
+                end = instruction.find(delimiter_quote, index)
+                if end < 0:
+                    break
+                delimiter = instruction[index:end]
+                index = end + 1
+            else:
+                start = index
+                while index < len(instruction) and not instruction[index].isspace():
+                    index += 1
+                delimiter = instruction[start:index]
+            if delimiter:
+                markers.append((delimiter, strip_tabs))
+            continue
+        index += 1
+    return markers
+
+
+def _instruction_lines(dockerfile: str) -> Iterator[str]:
+    """Yield Dockerfile instructions while omitting heredoc bodies."""
+    lines = dockerfile.splitlines()
+    index = 0
+    while index < len(lines):
+        if not lines[index].strip() or lines[index].lstrip().startswith("#"):
+            yield lines[index]
+            index += 1
+            continue
+        parts = [lines[index]]
+        index += 1
+        while parts[-1].rstrip().endswith("\\") and index < len(lines):
+            parts[-1] = parts[-1].rstrip()[:-1]
+            parts.append(lines[index])
+            index += 1
+        instruction = " ".join(parts)
+        yield instruction
+
+        if _INSTRUCTION_PATTERN.match(instruction) is None:
+            continue
+        for delimiter, strip_tabs in _heredoc_markers(instruction):
+            while index < len(lines):
+                body_line = lines[index]
+                index += 1
+                terminator = body_line.lstrip("\t") if strip_tabs else body_line
+                if terminator == delimiter:
+                    break
+
+
 class DockerBaseError(ValueError):
     """Raised when Dockerfile bases cannot be read or violate the DHI policy."""
 
 
 def _stages(dockerfile: str, *, strict: bool = False) -> Iterator[tuple[str, str | None]]:
-    for line in dockerfile.splitlines():
+    for line in _instruction_lines(dockerfile):
         if line.lstrip().startswith("#"):
             continue
         match = _FROM_PATTERN.match(line)

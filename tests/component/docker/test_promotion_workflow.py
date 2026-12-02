@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import textwrap
 from collections.abc import Mapping
 from pathlib import Path
@@ -390,19 +392,23 @@ exit 1
 """,
         "sha256sum": '#!/bin/bash\ncat > "$RUNNER_TEMP/checksum-input"\n[[ "${TEST_BAD_CHECKSUM:-}" != true ]]\n',
         "tar": r"""#!/bin/bash
-target=""
-last=""
-while (( $# )); do
-  if [[ "$1" == -C ]]; then
-    target="$2"
-    shift 2
-  else
-    last="$1"
-    shift
-  fi
-done
-if [[ "$last" == docker-scout ]]; then
+if [[ "$*" == *docker-scout* ]]; then
+  target=""
+  while (( $# )); do
+    if [[ "$1" == -C ]]; then
+      target="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
   : > "$target/docker-scout"
+else
+  target="${@: -1}"
+  /usr/bin/tar "$@"
+  if [[ "${TEST_SCOUT_FAIL:-}" == scan-layout ]]; then
+    rm -f "$target/index.json"
+  fi
 fi
 """,
         "docker": r"""#!/bin/bash
@@ -489,8 +495,51 @@ esac
     docker_scout.mkdir(parents=True)
     (work / "cache" / "sentinel").write_text("private cache state")
     (docker_scout / "sentinel").write_text("private Scout state")
+    archive_layout = tmp_path / "archive-layout"
+    (archive_layout / "blobs" / "sha256").mkdir(parents=True)
+    (archive_layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}\n')
+    manifests = []
+    for architecture, image_char, attestation_char in (("amd64", "a", "b"), ("arm64", "c", "d")):
+        image_digest = "sha256:" + image_char * 64
+        attestation_digest = "sha256:" + attestation_char * 64
+        manifests.extend(
+            [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": image_digest,
+                    "platform": {"os": "linux", "architecture": architecture},
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": attestation_digest,
+                    "platform": {"os": "unknown", "architecture": "unknown"},
+                    "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+                },
+            ]
+        )
+    nested = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": manifests,
+    }
+    nested_raw = json.dumps(nested, separators=(",", ":")).encode()
+    nested_hash = hashlib.sha256(nested_raw).hexdigest()
+    (archive_layout / "blobs" / "sha256" / nested_hash).write_bytes(nested_raw)
+    root = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "digest": f"sha256:{nested_hash}",
+            }
+        ],
+    }
+    (archive_layout / "index.json").write_text(json.dumps(root))
     archive = tmp_path / "candidate.tar"
-    archive.touch()
+    with tarfile.open(archive, "w") as archive_file:
+        for path in archive_layout.rglob("*"):
+            archive_file.add(path, arcname=path.relative_to(archive_layout))
     report = runner_temp / "scout-preview"
     report.mkdir()
     _verification_report(report, "amd64")
@@ -671,6 +720,11 @@ def test_pr_scout_preview_reports_both_final_images_without_a_published_baseline
         }
         calls = (temp / "docker-calls").read_text()
         assert calls.count("scout cves ") == 2
+        assert all(
+            f"oci-dir://{temp}/scout-impact/scan" in line
+            for line in calls.splitlines()
+            if line.startswith("scout cves ")
+        )
         assert "--only-vex-affected=false --vex-author ^$" in calls
         assert f"--only-vex-affected --vex-location {report}/base.vex.json" in calls
         report.rename(reports / f"scout-preview-linux-{arch}")
@@ -692,6 +746,23 @@ def test_pr_scout_preview_reports_both_final_images_without_a_published_baseline
     assert (tmp_path / "api-call").read_text().strip() == (
         f"api --method POST repos/{REPOSITORY}/check-runs --input scout-check.json"
     )
+
+
+def test_invalid_scan_layout_warns_and_leaves_pr_report_unavailable(tmp_path: Path) -> None:
+    env = _scout_environment(tmp_path, {}, failure="scan-layout")
+    env.update(PR_SCOUT_PREVIEW="true", COMPARE_BETA="false")
+
+    result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
+
+    assert result.returncode == 0, result.stderr
+    assert (
+        "::warning title=Scout preview unavailable::Could not isolate one non-attestation OCI manifest" in result.stdout
+    )
+    report = Path(env["RUNNER_TEMP"]) / "scout-preview"
+    assert not (report / "cves.json").exists()
+    assert not (report / "cves-raw.json").exists()
+    calls = Path(env["RUNNER_TEMP"]) / "docker-calls"
+    assert not calls.exists() or "scout cves " not in calls.read_text()
 
 
 @pytest.mark.parametrize("cause", ["credentials", "verification", "cves", "cves-raw.json", "invalid-report"])
@@ -916,6 +987,29 @@ def test_policy_step_blocks_before_credentials_and_resolves_runtime_aliases(tmp_
     assert result.returncode == 0, result.stderr
     assert _outputs(env) == {"ref": base}
     assert (tmp_path / "dhi-bases").read_text() == base + "\n"
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "rejected"),
+    [
+        ("FROM --platform=linux/amd64 example:latest\n", True),
+        ("# escape=`\nFROM `\n  --platform=linux/amd64 example:latest\n", True),
+        ("FROM example:latest\n", False),
+        ("# FROM --platform=linux/amd64 example:latest\nFROM example:latest\n", False),
+    ],
+)
+def test_ci_rejects_explicit_from_platform_overrides(tmp_path: Path, dockerfile: str, rejected: bool) -> None:
+    (tmp_path / "Dockerfile").write_text(dockerfile)
+    result = _run_script(
+        _shell("ci.yml", "Reject explicit FROM platform overrides"),
+        {**os.environ},
+        cwd=tmp_path,
+    )
+    if rejected:
+        assert result.returncode != 0
+        assert "Explicit FROM --platform overrides are not allowed" in result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("mismatched_alias", [False, True])

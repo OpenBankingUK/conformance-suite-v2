@@ -107,6 +107,42 @@ def test_external_bases_are_ordered_unique_and_skip_prior_stage_aliases() -> Non
     assert get_runtime_base(dockerfile, resolve_aliases=True) == first
 
 
+def test_from_in_quoted_heredoc_cannot_create_a_trusted_stage_alias() -> None:
+    fake_base = "dhi.io/python@sha256:" + "a" * 64
+    dockerfile = f"RUN python - <<'SCRIPT'\nFROM {fake_base} AS alpine\nSCRIPT\nFROM alpine AS runtime\n"
+
+    bases = get_base_images(dockerfile)
+    assert bases == ["alpine"]
+    with pytest.raises(DockerBaseError, match="digest-pinned dhi.io"):
+        require_pinned_dhi_bases(bases)
+
+
+def test_python_import_in_heredoc_is_not_parsed_as_a_from_instruction() -> None:
+    base = "dhi.io/python@sha256:" + "b" * 64
+    dockerfile = f"FROM {base} AS runtime\nRUN python <<PYTHON\nfrom os import path\nPYTHON\n"
+
+    assert get_base_images(dockerfile) == [base]
+
+
+def test_real_from_instructions_after_heredoc_are_still_recognized() -> None:
+    before = "dhi.io/python@sha256:" + "c" * 64
+    after = "dhi.io/alpine@sha256:" + "d" * 64
+    dockerfile = (
+        f'FROM {before} AS build\nRUN <<-"SCRIPT"\n\tFROM fake:1 AS ignored\n\tSCRIPT\nFROM {after} AS runtime\n'
+    )
+
+    assert get_base_images(dockerfile) == [before, after]
+    assert get_runtime_base(dockerfile) == after
+
+
+def test_full_line_comment_continuation_does_not_hide_unpinned_from() -> None:
+    dockerfile = "# comment \\\nFROM alpine AS runtime\n"
+
+    assert get_base_images(dockerfile) == ["alpine"]
+    with pytest.raises(DockerBaseError, match="digest-pinned dhi.io"):
+        require_pinned_dhi_bases(get_base_images(dockerfile))
+
+
 @pytest.mark.parametrize(
     "base",
     [

@@ -248,9 +248,11 @@ and sanitized package findings. The **Docker Scout preview** job's
 workflow-command interpretation disabled around package/advisory text.
 The workflow run's **Summary** shows the same totals. Each row counts affected
 package/advisory pairs on that platform, not distinct CVE IDs across packages
-or platforms.
-The check scans the PR merge build's attested OCI archives without pushing an
-image. It runs separate raw (VEX disabled) and filtered scans, applying Docker's
+or platforms. Counts come from Docker Scout's own indexing of the PR image; a
+scan-only OCI layout excludes BuildKit's attestation manifests and SBOM to avoid
+their package-identifier mismatches.
+The check scans the PR merge build's OCI archives without pushing an image. It
+runs separate raw (VEX disabled) and filtered scans, applying Docker's
 signature-verified, platform-specific VEX for the exact pinned DHI runtime base.
 A base that publishes no VEX is explicitly reported and scanned without base
 VEX filtering. Download `scout-preview-linux-amd64` or

@@ -59,7 +59,9 @@ wheels load on the runtime's libc, and log the Python OpenSSL version.
 
 The non-required **Docker Scout vulnerabilities** PR check shows VEX-filtered
 per-platform counts in its title and raw/suppressed counts and verification
-status in its details. Critical/High findings or unavailable reports are
+status in its details. Counts come from Docker Scout's own indexing of the PR
+image, with BuildKit attestation manifests and SBOM excluded from the scan-only
+OCI layout. Critical/High findings or unavailable reports are
 neutral, not failures. Read-only tokens may prevent publishing the check;
 the **Docker Scout preview** job summary and JSON artifacts remain available.
 

@@ -216,6 +216,25 @@ jobs:
       - name: Install release-tooling dependencies
         run: uv sync --frozen --no-install-project
 
+      - name: Reject explicit FROM platform overrides
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          dockerfile = Path("Dockerfile").read_text()
+          escape_directive = re.search(r"(?im)^# escape=([`\\])\s*$", dockerfile)
+          escape = escape_directive.group(1) if escape_directive else "\\"
+          dockerfile = re.sub(r"(?im)^# escape=[`\\][ \t]*\r?\n", "", dockerfile)
+          dockerfile = re.sub(rf"{re.escape(escape)}\r?\n[ \t]*", " ", dockerfile)
+          if re.search(r"(?im)^[ \t]*FROM[ \t]+--platform(?:=|[ \t])", dockerfile):
+              print(
+                  "::error::Explicit FROM --platform overrides are not allowed; "
+                  "the image must consume the current matrix platform."
+              )
+              raise SystemExit(1)
+          PY
+
       - name: Validate digest-pinned DHI bases
         id: runtime_base
         run: |
@@ -468,12 +487,21 @@ jobs:
           rm -rf "$work"
           mkdir -p "$work/oci"
 
-          # The archive is an OCI layout. oci-dir:// keeps BuildKit's
-          # provenance and SBOM visible to Scout, as on Docker Hub.
+          # Keep the original archive intact for promotion. Scout must index the
+          # image itself: BuildKit's attested SBOM uses package identifiers that
+          # can mismatch the platform's Alpine advisories.
           tar -xf "$ARCHIVE" -C "$work/oci"
+          scan_ready=true
+          if ! uv run python -m scripts.prepare_scout_scan_layout \
+              --source "$work/oci" --destination "$work/scan" --platform "$PLATFORM"; then
+            echo "::warning title=Scout preview unavailable::Could not isolate one non-attestation OCI manifest for $PLATFORM."
+            scan_ready=false
+          fi
 
           if [[ "$PR_SCOUT_PREVIEW" == "true" ]]; then
-            if ! jq -e '.status == "verified" and (.vex.status == "verified" or .vex.status == "none")' \
+            if [[ "$scan_ready" != true ]]; then
+              :
+            elif ! jq -e '.status == "verified" and (.vex.status == "verified" or .vex.status == "none")' \
                 "$report/verification.json" >/dev/null; then
               echo "::warning title=Scout preview unavailable::DHI verification evidence is unavailable."
             else
@@ -490,7 +518,7 @@ jobs:
                   args=("${vex_args[@]}")
                   output=cves.json
                 fi
-                if docker scout cves "oci-dir://$work/oci" --platform "$PLATFORM" \
+                if docker scout cves "oci-dir://$work/scan" --platform "$PLATFORM" \
                     "${args[@]}" --format gitlab --output "$work/$output"; then
                   mv "$work/$output" "$report/$output"
                 else
@@ -499,7 +527,7 @@ jobs:
               done
             fi
           fi
-          if [[ "$COMPARE_BETA" != "true" ]]; then
+          if [[ "$COMPARE_BETA" != "true" || "$scan_ready" != true ]]; then
             exit 0
           fi
 
@@ -554,10 +582,10 @@ jobs:
             base_status="**changed** from the published \`${published_base_digest}\`"
           fi
 
-          docker scout compare "oci-dir://$work/oci" --to "registry://$immutable_image" \
+          docker scout compare "oci-dir://$work/scan" --to "registry://$immutable_image" \
             --platform "$PLATFORM" --ignore-unchanged --format markdown --output "$work/compare.md"
           if [[ "$PR_SCOUT_PREVIEW" != "true" ]]; then
-            docker scout cves "oci-dir://$work/oci" --platform "$PLATFORM" \
+            docker scout cves "oci-dir://$work/scan" --platform "$PLATFORM" \
               --format only-packages --only-vuln-packages > "$work/cves.txt"
           fi
 
@@ -711,7 +739,7 @@ jobs:
           summary = [
               "## Docker Scout vulnerabilities", "",
               f'PR head `{sha}`; images built from PR merge commit `{os.environ["GITHUB_SHA"]}`.',
-              "Advisory only, not a merge or publication gate. Counts are package/advisory pairs.", "",
+              "Advisory only, not a merge or publication gate. Counts are package/advisory pairs from Docker Scout's own indexing of the PR image; the scan-only OCI layout excludes BuildKit's attestation manifests and SBOM.", "",
               "| Platform | Report | Critical | High | Medium | Low | Unspecified |",
               "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
           ]
