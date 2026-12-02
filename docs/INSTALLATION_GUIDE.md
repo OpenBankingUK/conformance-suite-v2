@@ -3,7 +3,7 @@
 [Project README](../README.md) | [Usage guide](USAGE_GUIDE.md) |
 [Developer guide](DEVELOPER_GUIDE.md)
 
-**FCS v2 `2.0.0-beta.30` is for evaluation only, not certification.** Docker,
+**FCS v2 `2.0.0-beta.31` is for evaluation only, not certification.** Docker,
 locally built images and source runs have the same beta restriction. Continue
 using FCS v1 for certification.
 
@@ -12,7 +12,7 @@ using FCS v1 for certification.
 | Setup | Requirements | Use when |
 | --- | --- | --- |
 | Published Docker image (recommended) | Docker installed and running; access to Docker Hub | You want to evaluate the browser UI without installing Python. |
-| Run from source | Git, Python 3.14.4+, uv, GNU Make and OpenSSL | You want to inspect the source or develop locally. |
+| Run from source | Git, Python 3.15.2+, uv, GNU Make and OpenSSL | You want to inspect the source or develop locally. |
 | Build a local image | Source checkout, Docker, access to `dhi.io` base images | You want to evaluate packaging changes; see the developer guide. |
 
 An ASPSP sandbox, client credentials and business test data are needed to
@@ -62,14 +62,17 @@ stores. It does not resume interrupted tests after restart.
 
 ## Alternative: run from source
 
-Install Git, Python 3.14.4 or later, [uv](https://docs.astral.sh/uv/), GNU Make
-and OpenSSL. `.python-version` pins 3.14.4; `pyproject.toml` requires at least
-that version. Ensure OpenSSL supports the `req -addext` option used by `make dev`.
-On Windows, use a Linux environment such as WSL for these Make/shell commands.
+Install Git, Python 3.15.2 or later, [uv](https://docs.astral.sh/uv/), GNU Make
+and OpenSSL. `.python-version` pins 3.15.2; `pyproject.toml` requires at least
+that version. Update uv with `uv self update` (or its installing package
+manager) before syncing; older uv releases may not recognise Python 3.15.2.
+Ensure OpenSSL supports the `req -addext` option used by `make dev`. On Windows,
+use a Linux environment such as WSL for these Make/shell commands.
 
 ```bash
 git clone https://github.com/OpenBankingUK/conformance-suite-v2.git
 cd conformance-suite-v2
+uv self update
 uv sync --frozen --no-install-project
 make dev
 ```
