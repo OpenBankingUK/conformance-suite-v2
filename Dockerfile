@@ -1,5 +1,5 @@
 # ─── Build stage ──────────────────────────────────────────────────────────────
-# The Alpine DHI builder and distroless runtime share Python 3.14 and musl.
+# The Alpine DHI builder and distroless runtime share Python 3.15 and musl.
 # Install native dependencies from locked musllinux wheels, without a compiler.
 #
 # Pulling from `dhi.io` requires `docker login dhi.io` using a Docker account
@@ -7,7 +7,7 @@
 # organisation-owned credential. Both stages pin multi-architecture index
 # digests for reproducibility on amd64 and arm64; base updates require a
 # reviewed digest bump and scanner policy reassessment.
-FROM dhi.io/python:3.14-alpine-dev@sha256:43fdaf4ee855c4875aa0debd40e01289ed4d832b670c9c9740fdcaef983e36f6 AS builder
+FROM dhi.io/python:3.15-alpine3.23-dev@sha256:4211c95ff20301e318a9fb57a7e82f75725b20ea64c2ef83d6825d7d0a79fdc4 AS builder
 
 # Install uv for fast, reproducible dependency resolution
 COPY --from=docker.io/astral/uv:0.13.8@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /usr/local/bin/uv
@@ -41,7 +41,7 @@ RUN mkdir -p /data/results /data/logs /data/sessions && \
 # ─── Runtime stage ────────────────────────────────────────────────────────────
 # Distroless DHI runtime variant: no shell, defaults to non-root UID/GID 65532.
 # Pinned to an exact digest for the same reasons as the builder stage above.
-FROM dhi.io/python:3.14-alpine@sha256:50131f6dfc073ca888f8f4a0cf859be3ac3334a0cd11957caf8be451beba56a2 AS runtime
+FROM dhi.io/python:3.15-alpine3.23@sha256:a41c4f57eababdf932386cf7bfc4b3fbdeb729ee5a426b29e90c905676c7a7ad AS runtime
 
 WORKDIR /app
 

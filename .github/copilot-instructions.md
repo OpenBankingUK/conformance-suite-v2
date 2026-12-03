@@ -53,15 +53,15 @@ Avoid subjective style preferences, speculative refactors ("this could be cleane
 
 - `Any` requires explicit justification — mypy strict requires annotations to exist, but does not stop someone from typing everything `Any`, so this is a real review call, not a mechanical one.
 
-### Python version (`requires-python = ">=3.14.4"`)
+### Python version (`requires-python = ">=3.15.2"`)
 
-This project targets **Python 3.14+**, so the following modern syntax is valid and MUST NOT be flagged as a SyntaxError or pre-3.x style:
+This project targets **Python 3.15+**, so the following modern syntax is valid and MUST NOT be flagged as a SyntaxError or pre-3.x style:
 
 - **PEP 758** — `except` and `except*` without parentheses around the exception tuple:
   ```python
   try:
       ...
-  except ValueError, TypeError:  # valid on 3.14+
+  except ValueError, TypeError:  # valid on 3.15+
       ...
   ```
   This is the accepted PEP 758 syntax and is semantically identical to `except (ValueError, TypeError):`. It is NOT the Python 2 `except Exception, name:` binding form (which was removed in 3.x). Do not request a change purely on the basis that the syntax looks unfamiliar.
@@ -87,7 +87,7 @@ Branch naming, PR size, and push-vs-PR workflow are contributor/process guidance
 
 ## 7. Docker
 
-- Base image pinned to a specific version tag (e.g. `python:3.14.4-alpine3.22`).
+- Base image pinned to a specific version tag (e.g. `python:3.15.2-alpine3.23`).
 - Prefer multi-stage builds.
 - Application runs as non-root.
 - `COPY` ordered to maximise layer cache (dependency files before source).

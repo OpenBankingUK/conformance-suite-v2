@@ -739,13 +739,13 @@ def test_authenticated_scout_preparation_cannot_import_repository_python(tmp_pat
     env = _scout_environment(tmp_path, {})
     checkout = tmp_path / "checkout"
     checkout.mkdir()
-    sentinel = tmp_path / "repository-imported"
+    marker = tmp_path / "repository-imported"
     for module in ("sitecustomize", "json", "pathlib", "hashlib"):
-        (checkout / f"{module}.py").write_text(f"open({str(sentinel)!r}, 'w').write('imported')\n")
+        (checkout / f"{module}.py").write_text(f"open({str(marker)!r}, 'w').write('imported')\n")
     env["PYTHONPATH"] = str(checkout)
     result = _run_script(_shell("ci.yml", SCOUT_STEP), env, cwd=checkout)
     assert result.returncode == 0, result.stderr
-    assert not sentinel.exists()
+    assert not marker.exists()
     assert (Path(env["RUNNER_TEMP"]) / "scout-preview/comparison.json").exists()
     assert not (Path(env["RUNNER_TEMP"]) / "scout-impact/registry-auth.json").exists()
 

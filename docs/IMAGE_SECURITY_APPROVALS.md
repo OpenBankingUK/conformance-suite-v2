@@ -103,7 +103,7 @@ approval. To evaluate it, use a published preview image:
    ```bash
    docker scout vex get --verify --platform linux/amd64 \
      --output base-amd64.vex.json \
-     registry://dhi.io/python:3.14-alpine@sha256:<runtime-base-digest>
+     registry://dhi.io/python:3.15-alpine3.23@sha256:<runtime-base-digest>
    ```
 
    If full verification fails, retry with `--verify --skip-tlog`. This still

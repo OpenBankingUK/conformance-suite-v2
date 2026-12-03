@@ -37,11 +37,14 @@ or design choice has been implemented.
 
 ## Prerequisites
 
-- Python 3.14.4+ (`.python-version` pins 3.14.4)
+- Python 3.15.2+ (`.python-version` pins 3.15.2)
 - [uv](https://docs.astral.sh/uv/) package manager
 - Git, GNU Make and OpenSSL (with `req -addext` support for local HTTPS)
 - Docker for container builds; authenticate with `docker login dhi.io` before
   pulling the Docker Hardened Image bases
+
+Update uv with `uv self update` (or its installing package manager) before
+syncing dependencies; older uv releases may not recognise Python 3.15.2.
 
 Docker builds use digest-pinned Alpine Docker Hardened Images for amd64 and
 arm64. Every external `FROM` must be a digest-pinned `dhi.io` image; tags and
@@ -55,9 +58,11 @@ published VEX is allowed; an invalid signature is not.
 Run `uv run python -m scripts.validate_docker_base --print-dhi-bases` to check
 the policy locally. See [CI/CD strategy §11](CICD_STRATEGY.md#11-docker-hardened-images)
 before changing bases. The builder installs locked binary wheels, without source
-builds. The runtime ships without a shell or pip and runs as UID/GID `65532`;
-per-platform CI smoke tests verify these properties, check that the native
-wheels load on the runtime's libc, and log the Python OpenSSL version.
+builds, so native dependencies must publish compatible musllinux wheels for
+Python 3.15 on both x86_64 and aarch64. The runtime ships without a shell or
+pip and runs as UID/GID `65532`; per-platform CI smoke tests verify these
+properties, check that the native wheels load on the runtime's libc, and log
+the Python OpenSSL version.
 
 The non-required **Docker Scout vulnerabilities** PR check shows VEX-filtered
 per-platform counts in its title and raw/suppressed counts and verification
