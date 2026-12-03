@@ -527,7 +527,8 @@ jobs:
                   raise ValueError("Unsupported OCI descriptor")
 
           index = json.loads((layout / "index.json").read_text())
-          if index.get("schemaVersion") != 2 or index.get("mediaType") not in indexes:
+          # OCI makes this field optional; some Skopeo versions omit it.
+          if index.get("schemaVersion") != 2 or ("mediaType" in index and index["mediaType"] not in indexes):
               raise ValueError("Invalid OCI index")
           for descriptor in index["manifests"]:
               visit(descriptor, set())
@@ -539,7 +540,8 @@ jobs:
           (layout / "index.json").write_text(json.dumps(index) + "\n")
           PY
             jq -e '
-              .schemaVersion == 2 and .mediaType == "application/vnd.oci.image.index.v1+json"
+              .schemaVersion == 2
+              and ((has("mediaType") | not) or .mediaType == "application/vnd.oci.image.index.v1+json")
               and (.manifests | type == "array" and length == 1
                 and (.[0].mediaType | IN("application/vnd.oci.image.manifest.v1+json","application/vnd.docker.distribution.manifest.v2+json"))
                 and .[0].annotations["vnd.docker.reference.type"] != "attestation-manifest")

@@ -429,6 +429,11 @@ case "$1" in
     fi
     mkdir -p "$destination"
     /usr/bin/tar -xf "$ARCHIVE" -C "$destination"
+    if [[ -n "${TEST_INDEX_METADATA:-}" ]]; then
+      jq --argjson metadata "$TEST_INDEX_METADATA" 'del(.mediaType) + $metadata' \
+        "$destination/index.json" > "$destination/metadata.json"
+      mv "$destination/metadata.json" "$destination/index.json"
+    fi
     if [[ "${TEST_SCOUT_FAIL:-}" == ambiguous-layout ]]; then
       jq '.manifests += .manifests' "$destination/index.json" > "$destination/ambiguous.json"
       mv "$destination/ambiguous.json" "$destination/index.json"
@@ -887,6 +892,43 @@ def test_scout_layout_uses_config_when_manifest_descriptor_omits_platform(tmp_pa
     assert len(copied["manifests"]) == 1
     assert "platform" not in copied["manifests"][0]
     assert "attestation-manifest" not in json.dumps(copied)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "available"),
+    [
+        ({}, True),
+        ({"mediaType": "application/vnd.oci.image.manifest.v1+json"}, False),
+        ({"mediaType": None}, False),
+    ],
+)
+def test_scout_layout_index_media_type_is_optional_but_validated(
+    tmp_path: Path, metadata: dict[str, object], available: bool
+) -> None:
+    env = _scout_environment(tmp_path, {})
+    fixture = tmp_path / "input.json"
+    fixture.write_text(json.dumps(_sarif_report(["High"])))
+    env.update(PR_SCOUT_PREVIEW="true", TEST_REPORT=str(fixture), TEST_INDEX_METADATA=json.dumps(metadata))
+
+    result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
+
+    assert result.returncode == 0, result.stderr
+    temp = Path(env["RUNNER_TEMP"])
+    report = temp / "scout-preview"
+    if available:
+        for filename in ("cves.json", "cves-raw.json"):
+            assert json.loads((report / filename).read_text()) == json.loads(fixture.read_text())
+        assert (report / "comparison.json").exists()
+        for filename in ("scanned-index.json", "compared-index.json"):
+            index = json.loads((temp / filename).read_text())
+            assert "mediaType" not in index
+            assert len(index["manifests"]) == 1
+            assert "attestation-manifest" not in json.dumps(index)
+    else:
+        assert "::warning title=Scout preview unavailable::" in result.stdout
+        assert not (report / "cves.json").exists()
+        assert not (report / "cves-raw.json").exists()
+        assert not (report / "comparison.json").exists()
 
 
 @pytest.mark.parametrize(
