@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Include only AIS consent permissions required by the selected tests, so
+  optional `ReadPartyPSU` is omitted unless a selected test calls `/party`.
 - Use one Dockerfile parser for DHI and platform policy, honoring whitespace in
   parser directives, logical-line continuations and quoted heredocs so real
   stages cannot be hidden or confused with heredoc content.
