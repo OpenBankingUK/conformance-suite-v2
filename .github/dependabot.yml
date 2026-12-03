@@ -3,7 +3,9 @@
 #
 # Dependabot PR CI only receives Dependabot secrets, so the read-only
 # DOCKER_ORG_USERNAME and DOCKER_ORG_ACCESS_TOKEN must be configured there for
-# private DHI pulls. Publishing credentials must remain environment-scoped.
+# private DHI pulls and mandatory Docker-signature verification. Publishing
+# credentials must remain environment-scoped. The advisory Scout check may
+# warn instead of posting a check-run when Dependabot's token is read-only.
 version: 2
 
 registries:
@@ -25,8 +27,10 @@ updates:
 
   - package-ecosystem: docker
     # Builder and runtime digests are refreshed together. New digests within
-    # the selected DHI Python 3.14 image family need no allowlist update;
-    # CI validates the image contract and smoke-tests both platforms.
+    # the selected DHI Python image family need no allowlist update.
+    # CI requires pinned dhi.io FROM bases, verifies provenance and any runtime
+    # VEX with Docker's key, and smoke-tests both platforms. Rekor fallback warns;
+    # vulnerability counts remain advisory.
     directory: /
     registries: [dhi]
     schedule:

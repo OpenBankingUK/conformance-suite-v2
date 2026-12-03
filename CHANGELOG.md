@@ -9,16 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add a non-required `Docker Scout vulnerabilities` PR check with per-platform
+  VEX-filtered severity counts in its title, raw and suppressed counts,
+  Docker-signature/Rekor status and package findings in its details. Critical,
+  High or unavailable reports conclude neutral; other complete reports succeed.
+  Read-only tokens warn without failing the reporting job. Build the reports
+  from Docker Scout's own indexing of the PR image, excluding BuildKit
+  attestation manifests and SBOM from the scan-only OCI layout.
+- Require every external Dockerfile `FROM` base to be a digest-pinned `dhi.io`
+  image. Both platform Image jobs verify Docker-signed SLSA provenance and any
+  runtime VEX before build, preferring full Rekor verification and warning
+  before a Docker-key-only `--skip-tlog` retry. A confirmed absence of runtime
+  VEX is allowed; policy, signature and evidence validation failures block.
+  `COPY --from` references remain outside the FROM policy.
+
 ### Fixed
 
 - Include only AIS consent permissions required by the selected tests, so
   optional `ReadPartyPSU` is omitted unless a selected test calls `/party`.
-- Continue the published-beta Docker Scout comparison when signed runtime-base
-  VEX retrieval or verification fails for the PR preview.
-- Accept any Docker base image that builds and passes the image checks. CI no
-  longer validates the base image's registry, tag, digest or distribution, so a
-  base-image change or Dependabot digest bump is no longer rejected because of
-  its name or operating system. The Docker smoke test now checks behaviour (pip
+- Use one Dockerfile parser for DHI and platform policy, honoring whitespace in
+  parser directives, logical-line continuations and quoted heredocs so real
+  stages cannot be hidden or confused with heredoc content.
+- Isolate repository policy/version tooling in a secret-free CI job and remove
+  registry/Scout credentials before installing dependencies or running repository
+  scripts on Image runners. Scan preparation uses system tools and isolated Python.
+- Use Scout SARIF reports instead of the crashing GitLab formatter, with validated,
+  de-duplicated package/advisory counts and exact raw/filtered consistency checks.
+  Index both the candidate and immutable published baseline without BuildKit
+  attested SBOMs, using relative OCI references so VEX matching works; retain the
+  comparison and its baseline digest as PR artifacts.
+- Keep the optional published-beta Docker Scout comparison independent of
+  advisory scan failures. Save separate raw and VEX-filtered reports with
+  verification evidence; malformed or incomplete reports never imply zero findings.
+- Permit DHI tags, distributions and digest refreshes without a fixed base
+  allowlist while enforcing registry, pinning and authenticity checks.
+  The Docker smoke test checks behaviour (pip
   is absent and the locked native wheels load) instead of OS identifiers and
   package names; the non-root, no-shell, read-only filesystem and health checks
   are unchanged.

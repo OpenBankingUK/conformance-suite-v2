@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import textwrap
 from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -23,6 +26,9 @@ PROMOTION = "_promote-image.yml"
 IDENTITY = "Validate the triggering CI run"
 LOCATE = "Locate and verify the successful candidate-image run"
 SCOUT_STEP = "Report Docker Scout findings"
+VERIFY_STEP = "Verify Docker signatures for DHI bases"
+INSTALL_SCOUT = "Install pinned Docker Scout"
+HEAD_SHA = "9" * 40
 
 BOUNDARIES = r"""
 gh() {
@@ -370,7 +376,9 @@ skopeo() { [[ "$1" == copy ]]; }
         assert "untrusted-config-value" not in result.stderr
 
 
-def _scout_environment(tmp_path: Path, provenance: Mapping[str, object], failure: str = "") -> dict[str, str]:
+def _scout_environment(
+    tmp_path: Path, provenance: Mapping[str, object], failure: str = "", *, platform_metadata: bool = True
+) -> dict[str, str]:
     stubs = tmp_path / "bin"
     stubs.mkdir()
     commands = {
@@ -385,39 +393,108 @@ while (( $# )); do
 done
 exit 1
 """,
-        "sha256sum": '#!/bin/bash\ncat > "$RUNNER_TEMP/checksum-input"\n',
+        "sha256sum": '#!/bin/bash\ncat > "$RUNNER_TEMP/checksum-input"\n[[ "${TEST_BAD_CHECKSUM:-}" != true ]]\n',
         "tar": r"""#!/bin/bash
-target=""
-last=""
-while (( $# )); do
-  if [[ "$1" == -C ]]; then
-    target="$2"
-    shift 2
-  else
-    last="$1"
-    shift
-  fi
-done
-if [[ "$last" == docker-scout ]]; then
+if [[ "$*" == *docker-scout* ]]; then
+  target=""
+  while (( $# )); do
+    if [[ "$1" == -C ]]; then
+      target="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
   : > "$target/docker-scout"
+else
+  /usr/bin/tar "$@"
 fi
 """,
+        "skopeo": r"""#!/bin/bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$RUNNER_TEMP/skopeo-calls"
+case "$1" in
+  copy)
+    [[ "$*" == "copy --all --preserve-digests "* ]]
+    source="${@: -2:1}"
+    destination="${@: -1}"
+    destination="${destination#oci:}"
+    destination="${destination%:scan}"
+    [[ "${TEST_SCOUT_FAIL:-}" != scan-layout ]] || exit 47
+    if [[ "$source" == docker://* ]]; then
+      [[ "$source" == *"@sha256:"* && "$*" == *"--src-authfile "* ]]
+      [[ "${TEST_SCOUT_FAIL:-}" != published-layout ]] || exit 48
+    else
+      [[ "$source" == "oci-archive:$ARCHIVE" ]]
+    fi
+    mkdir -p "$destination"
+    /usr/bin/tar -xf "$ARCHIVE" -C "$destination"
+    if [[ -n "${TEST_INDEX_METADATA:-}" ]]; then
+      jq --argjson metadata "$TEST_INDEX_METADATA" 'del(.mediaType) + $metadata' \
+        "$destination/index.json" > "$destination/metadata.json"
+      mv "$destination/metadata.json" "$destination/index.json"
+    fi
+    if [[ "${TEST_SCOUT_FAIL:-}" == ambiguous-layout ]]; then
+      jq '.manifests += .manifests' "$destination/index.json" > "$destination/ambiguous.json"
+      mv "$destination/ambiguous.json" "$destination/index.json"
+    elif [[ "${TEST_SCOUT_FAIL:-}" == attestation-layout ]]; then
+      jq '.manifests[0].annotations["vnd.docker.reference.type"] = "attestation-manifest"' \
+        "$destination/index.json" > "$destination/attestation.json"
+      mv "$destination/attestation.json" "$destination/index.json"
+    fi
+    ;;
+  inspect)
+    [[ "$2" == --config ]]
+    if [[ "${TEST_SCOUT_FAIL:-}" == wrong-platform ]]; then
+      printf '{"os":"linux","architecture":"unverified"}\n'
+    else
+      printf '{"os":"linux","architecture":"%s"}\n' "${PLATFORM#linux/}"
+    fi
+    ;;
+  login)
+    [[ "$*" == *"--authfile $RUNNER_TEMP/scout-impact/registry-auth.json"* ]]
+    cat >/dev/null
+    printf '{"auths":{}}\n' > "$RUNNER_TEMP/scout-impact/registry-auth.json"
+    ;;
+  *) exit 49 ;;
+esac
+""",
         "docker": r"""#!/bin/bash
+printf '%s\n' "$*" >> "$RUNNER_TEMP/docker-calls"
+output=""
+previous=""
+for arg in "$@"; do
+  if [[ "$previous" == --output ]]; then output="$arg"; fi
+  previous="$arg"
+done
 case "$*" in
+  "scout attest list "*)
+    [[ "${TEST_VERIFY_FAIL:-}" != listing ]] || exit 49
+    cat "$RUNNER_TEMP/attestations.json"
+    ;;
+  "scout attest get "*)
+    cp "$RUNNER_TEMP/provenance.json" "$output"
+    [[ "${TEST_VERIFY_FAIL:-}" != signature && "${TEST_VERIFY_FAIL:-}" != provenance-signature ]] || exit 50
+    [[ "${TEST_VERIFY_FAIL:-}" != fallback || "$*" == *"--verify --skip-tlog"* ]] || exit 51
+    ;;
   "scout vex get "*)
-    [[ "${TEST_VEX_FAIL:-}" != true ]] || exit 47
-    [[ "$*" == "scout vex get --verify --platform $PLATFORM --output $RUNNER_TEMP/scout-impact/base.vex.json registry://$RUNTIME_BASE" ]] || exit 48
-    printf '{"statements":[]}\n' > "${8}"
+    cp "$RUNNER_TEMP/vex.json" "$output"
+    [[ "${TEST_VERIFY_FAIL:-}" != signature && "${TEST_VERIFY_FAIL:-}" != vex-signature ]] || exit 50
+    [[ "${TEST_VERIFY_FAIL:-}" != fallback || "$*" == *"--verify --skip-tlog"* ]] || exit 51
     ;;
   "buildx imagetools inspect "*)
     [[ "${TEST_SCOUT_FAIL:-}" != manifest ]] || exit 41
-    if [[ "$*" == *"{{.Manifest.Digest}}"* ]]; then
+    if [[ "$*" == *"--raw" ]]; then
+      cat "$RUNNER_TEMP/index.json"
+    elif [[ "$*" == *"{{.Manifest.Digest}}"* ]]; then
       printf 'sha256:%064d\n' 1
     else
       cat "$TEST_PROVENANCE"
     fi
     ;;
   "scout compare "*)
+    [[ "$*" == *"scout compare oci-dir://scan --to oci-dir://published"* ]] || exit 45
+    cp "$RUNNER_TEMP/scout-impact/published/index.json" "$RUNNER_TEMP/compared-index.json"
     [[ "${TEST_SCOUT_FAIL:-}" != compare ]] || exit 42
     while (( $# )); do
       if [[ "$1" == --output ]]; then
@@ -429,15 +506,25 @@ case "$*" in
     exit 1
     ;;
   "scout cves "*)
-    if [[ "$*" == *"--format gitlab"* ]]; then
-      [[ "$*" == "scout cves oci-dir://$RUNNER_TEMP/scout-impact/oci --platform $PLATFORM --vex-location $RUNNER_TEMP/scout-impact/base.vex.json --format gitlab --output "* ]] || exit 45
-      cp "$TEST_REPORT" "${11}" || exit 46
+    [[ "$*" == "scout cves oci-dir://scan "* && "$PWD" == "$RUNNER_TEMP/scout-impact" ]] || exit 45
+    cp "$RUNNER_TEMP/scout-impact/scan/index.json" "$RUNNER_TEMP/scanned-index.json"
+    if [[ "$*" == *"--format sarif"* ]]; then
+      if [[ "$*" == *"--only-vex-affected=false --vex-author ^$"* ]]; then
+        cp "${TEST_RAW_REPORT:-$TEST_REPORT}" "$output" || exit 46
+      else
+        [[ "$*" == *"--only-vex-affected --vex-location $RUNNER_TEMP/scout-preview/base.vex.json"* ||
+           "$*" == *"--vex-author ^$"* ]] || exit 45
+        cp "$TEST_REPORT" "$output" || exit 46
+      fi
       # Simulate a scanner leaving output on disk before reporting a failure.
-      [[ "${TEST_SCOUT_FAIL:-}" != cves ]]
+      [[ "${TEST_SCOUT_FAIL:-}" != cves && "${TEST_SCOUT_FAIL:-}" != "$(basename "$output")" ]]
       exit
     fi
     [[ "${TEST_SCOUT_FAIL:-}" != cves ]] || exit 43
     printf 'fixture-package 1.0.0\n'
+    ;;
+  "logout dhi.io")
+    rm -f "$HOME/.docker/config.json"
     ;;
   *)
     echo "Unexpected docker invocation: $*" >&2
@@ -463,8 +550,66 @@ esac
     docker_scout.mkdir(parents=True)
     (work / "cache" / "sentinel").write_text("private cache state")
     (docker_scout / "sentinel").write_text("private Scout state")
+    archive_layout = tmp_path / "archive-layout"
+    (archive_layout / "blobs" / "sha256").mkdir(parents=True)
+    (archive_layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}\n')
+    manifests = []
+    for architecture, attestation_char in (("amd64", "b"), ("arm64", "d")):
+        config_raw = json.dumps(
+            {"os": "linux", "architecture": "unknown" if failure == "config-mismatch" else architecture}
+        ).encode()
+        config_hash = hashlib.sha256(config_raw).hexdigest()
+        (archive_layout / "blobs/sha256" / config_hash).write_bytes(config_raw)
+        manifest_raw = json.dumps({"config": {"digest": f"sha256:{config_hash}"}, "layers": []}).encode()
+        manifest_hash = hashlib.sha256(manifest_raw).hexdigest()
+        (archive_layout / "blobs/sha256" / manifest_hash).write_bytes(manifest_raw)
+        image_digest = f"sha256:{manifest_hash}"
+        attestation_digest = "sha256:" + attestation_char * 64
+        manifests.extend(
+            [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": image_digest,
+                    "platform": {"os": "linux", "architecture": architecture},
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": attestation_digest,
+                    "platform": {"os": "unknown", "architecture": "unknown"},
+                    "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+                },
+            ]
+        )
+    if not platform_metadata:
+        for descriptor in manifests:
+            descriptor.pop("platform", None)
+    nested = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": manifests,
+    }
+    nested_raw = json.dumps(nested, separators=(",", ":")).encode()
+    nested_hash = hashlib.sha256(nested_raw).hexdigest()
+    (archive_layout / "blobs" / "sha256" / nested_hash).write_bytes(nested_raw)
+    root = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "digest": f"sha256:{nested_hash}",
+            }
+        ],
+    }
+    (archive_layout / "index.json").write_text(json.dumps(root))
     archive = tmp_path / "candidate.tar"
-    archive.touch()
+    with tarfile.open(archive, "w") as archive_file:
+        for path in archive_layout.rglob("*"):
+            archive_file.add(path, arcname=path.relative_to(archive_layout))
+    report = runner_temp / "scout-preview"
+    report.mkdir()
+    _verification_report(report, "amd64")
+    (report / "base.vex.json").write_text("{}")
 
     return {
         "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
@@ -485,7 +630,52 @@ esac
         "DOCKER_SCOUT_HUB_PASSWORD": "stub",  # pragma: allowlist secret -- fake test stub
         "TEST_PROVENANCE": str(provenance_path),
         "TEST_SCOUT_FAIL": failure,
-        "TEST_VEX_FAIL": "false",
+    }
+
+
+def _verification_report(directory: Path, arch: str, *, vex: str = "verified", mode: str = "rekor") -> None:
+    (directory / "verification.json").write_text(
+        json.dumps(
+            {
+                "status": "verified",
+                "platform": f"linux/{arch}",
+                "bases": [{"reference": "dhi.io/python@sha256:" + "a" * 64, "provenance": mode}],
+                "vex": {
+                    "status": vex,
+                    "attestations": 1 if vex == "verified" else 0,
+                    "statements": 1 if vex == "verified" else 0,
+                    "verification": mode if vex == "verified" else "not-applicable",
+                },
+            }
+        )
+    )
+
+
+def _sarif_report(severities: list[str], package: str = "fixture-package") -> dict[str, object]:
+    return {
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "docker scout",
+                        "rules": [
+                            {
+                                "id": f"CVE-2026-{1000 + index}",
+                                "properties": {
+                                    "cvssV3_severity": "UNSPECIFIED" if severity == "Unknown" else severity.upper(),
+                                    "purls": [f"pkg:apk/{quote(package, safe='')}@1.0"],
+                                },
+                            }
+                            for index, severity in enumerate(severities)
+                        ],
+                    }
+                },
+                "results": [
+                    {"ruleId": f"CVE-2026-{1000 + index}", "ruleIndex": index} for index in range(len(severities))
+                ],
+            }
+        ],
     }
 
 
@@ -514,6 +704,16 @@ def test_scout_report_summarizes_published_base_provenance_and_cleans_state(
     assert f"**Runtime base:** `{env['RUNTIME_BASE']}` is {expected_status}." in summary
     assert "`No changes`" in summary
     assert "fixture-package 1.0.0" in summary
+    comparison = Path(env["RUNNER_TEMP"]) / "scout-preview/comparison.json"
+    assert json.loads(comparison.read_text()) == {
+        "platform": "linux/amd64",
+        "published_image": "openbanking/conformance-suite-v2@sha256:" + "0" * 63 + "1",
+        "indexing": "Scout indexes both images without attestation manifests",
+    }
+    assert "No changes" in comparison.with_suffix(".md").read_text()
+    copied = json.loads((Path(env["RUNNER_TEMP"]) / "compared-index.json").read_text())
+    assert len(copied["manifests"]) == 1
+    assert "attestation-manifest" not in json.dumps(copied)
     assert not (Path(env["RUNNER_TEMP"]) / "scout-impact").exists()
     assert not (Path(env["HOME"]) / ".docker" / "scout").exists()
 
@@ -535,33 +735,87 @@ def test_failed_scout_command_warns_and_cleans_both_state_directories(tmp_path: 
     assert not (Path(env["HOME"]) / ".docker" / "scout").exists()
 
 
-def test_vex_failure_does_not_skip_published_beta_comparison(tmp_path: Path) -> None:
+def test_authenticated_scout_preparation_cannot_import_repository_python(tmp_path: Path) -> None:
     env = _scout_environment(tmp_path, {})
-    env.update(PR_SCOUT_PREVIEW="true", TEST_VEX_FAIL="true")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    sentinel = tmp_path / "repository-imported"
+    for module in ("sitecustomize", "json", "pathlib", "hashlib"):
+        (checkout / f"{module}.py").write_text(f"open({str(sentinel)!r}, 'w').write('imported')\n")
+    env["PYTHONPATH"] = str(checkout)
+    result = _run_script(_shell("ci.yml", SCOUT_STEP), env, cwd=checkout)
+    assert result.returncode == 0, result.stderr
+    assert not sentinel.exists()
+    assert (Path(env["RUNNER_TEMP"]) / "scout-preview/comparison.json").exists()
+    assert not (Path(env["RUNNER_TEMP"]) / "scout-impact/registry-auth.json").exists()
+
+
+def test_final_image_cleanup_removes_registry_and_scout_credentials(tmp_path: Path) -> None:
+    env = _scout_environment(tmp_path, {})
+    config = Path(env["HOME"]) / ".docker/config.json"
+    config.write_text('{"auths":{"dhi.io":{}}}\n')
+    result = _run_script(_shell("ci.yml", "Log out of dhi.io before running repository scripts", occurrence=1), env)
+    assert result.returncode == 0, result.stderr
+    assert not config.exists()
+    assert not (config.parent / "scout").exists()
+
+
+@pytest.mark.parametrize("failure", ["published-layout", "compare"])
+def test_published_comparison_failure_preserves_completed_pr_reports(tmp_path: Path, failure: str) -> None:
+    env = _scout_environment(tmp_path, {}, failure=failure)
+    fixture = tmp_path / "input.json"
+    fixture.write_text(json.dumps(_sarif_report(["High"])))
+    env.update(PR_SCOUT_PREVIEW="true", TEST_REPORT=str(fixture))
+    result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
+    assert "::warning title=Scout impact report incomplete::" in result.stdout
+    report = Path(env["RUNNER_TEMP"]) / "scout-preview"
+    for filename in ("cves.json", "cves-raw.json"):
+        assert json.loads((report / filename).read_text()) == json.loads(fixture.read_text())
+    assert not (report / "comparison.json").exists()
+    assert not (Path(env["RUNNER_TEMP"]) / "scout-impact").exists()
+
+
+def test_missing_verification_report_does_not_skip_optional_published_beta_comparison(tmp_path: Path) -> None:
+    env = _scout_environment(tmp_path, {})
+    env.update(PR_SCOUT_PREVIEW="true")
+    report = Path(env["RUNNER_TEMP"]) / "scout-preview"
+    (report / "verification.json").unlink()
 
     result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
 
     assert result.returncode == 0, result.stderr
-    assert "Could not retrieve and verify the signed runtime-base VEX" in result.stdout
-    report = Path(env["RUNNER_TEMP"]) / "scout-preview"
-    assert (report / "vex-unavailable").exists()
+    assert "DHI verification evidence is unavailable" in result.stdout
     assert not (report / "cves.json").exists()
     summary = Path(env["GITHUB_STEP_SUMMARY"]).read_text()
     assert "## Docker Scout impact (linux/amd64)" in summary
     assert "`No changes`" in summary
 
 
-def _preview_report(tmp_path: Path) -> tuple[str, str]:
+def _preview_report(tmp_path: Path, *, api_failure: bool = False) -> tuple[str, str]:
     path = tmp_path / "summary.md"
     env = {
         "PATH": os.environ["PATH"],
         "GITHUB_STEP_SUMMARY": str(path),
         "GITHUB_SHA": SOURCE_SHA,
+        "PR_HEAD_SHA": HEAD_SHA,
         "GITHUB_REPOSITORY": REPOSITORY,
         "GITHUB_RUN_ID": "123",
         "GITHUB_SERVER_URL": "https://github.com",
+        "TEST_API_FAILURE": "true" if api_failure else "false",
+        "TEST_PYTHON": sys.executable,
     }
-    result = _run_script(_shell("ci.yml", "View vulnerability report (packages and CVEs)"), env, cwd=tmp_path)
+    result = _run_script(
+        """
+python3() { "$TEST_PYTHON" "$@"; }
+gh() {
+  printf '%s\\n' "$*" > api-call
+  [[ "$TEST_API_FAILURE" != true ]]
+}
+"""
+        + _shell("ci.yml", "View vulnerability report (packages and CVEs)"),
+        env,
+        cwd=tmp_path,
+    )
     assert result.returncode == 0, result.stderr
     return path.read_text(), result.stdout
 
@@ -574,15 +828,7 @@ def test_pr_scout_preview_reports_both_final_images_without_a_published_baseline
         platform_dir.mkdir()
         env = _scout_environment(platform_dir, {}, failure="manifest")
         fixture = platform_dir / "input.json"
-        vulnerabilities = [
-            {
-                "severity": s,
-                "identifiers": [{"value": f"CVE-2026-{1000 + index}"}],
-                "location": {"dependency": {"package": {"name": "fixture-package"}, "version": "1.0"}},
-            }
-            for index, s in enumerate(severities)
-        ]
-        fixture.write_text(json.dumps({"scan": {"status": "success"}, "vulnerabilities": vulnerabilities}))
+        fixture.write_text(json.dumps(_sarif_report(severities)))
         env.update(
             PR_SCOUT_PREVIEW="true",
             COMPARE_BETA="true" if arch == "amd64" else "false",
@@ -590,55 +836,147 @@ def test_pr_scout_preview_reports_both_final_images_without_a_published_baseline
             RUNNER_ARCH="X64" if arch == "amd64" else "ARM64",
             TEST_REPORT=str(fixture),
         )
+        report = Path(env["RUNNER_TEMP"]) / "scout-preview"
+        _verification_report(report, arch)
+        raw = platform_dir / "raw.json"
+        raw.write_text(json.dumps(_sarif_report([*severities, "High"])))
+        env["TEST_RAW_REPORT"] = str(raw)
+        archive_before = Path(env["ARCHIVE"]).read_bytes()
         result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
         assert result.returncode == 0, result.stderr
         assert ("Could not resolve the published beta" in result.stdout) == (arch == "amd64")
         temp = Path(env["RUNNER_TEMP"])
-        assert (temp / "checksum-input").read_text().split() == [
-            env[f"SCOUT_CLI_SHA256_{arch.upper()}"],
-            str(temp / f"scout-impact/docker-scout_1.29.0_linux_{arch}.tar.gz"),
-        ]
         report = temp / "scout-preview"
-        assert [p.name for p in report.iterdir()] == ["cves.json"]
+        assert {p.name for p in report.iterdir()} == {
+            "cves.json",
+            "cves-raw.json",
+            "base.vex.json",
+            "verification.json",
+        }
+        calls = (temp / "docker-calls").read_text()
+        assert calls.count("scout cves ") == 2
+        assert all("oci-dir://scan" in line for line in calls.splitlines() if line.startswith("scout cves "))
+        assert "--only-vex-affected=false --vex-author ^$" in calls
+        assert f"--only-vex-affected --vex-location {report}/base.vex.json" in calls
+        copied = json.loads((temp / "scanned-index.json").read_text())
+        assert len(copied["manifests"]) == 1
+        assert copied["manifests"][0]["platform"] == {"os": "linux", "architecture": arch}
+        assert "attestation-manifest" not in json.dumps(copied)
+        assert Path(env["ARCHIVE"]).read_bytes() == archive_before
         report.rename(reports / f"scout-preview-linux-{arch}")
 
     summary, log = _preview_report(tmp_path)
     assert SOURCE_SHA in summary
-    assert "| linux/amd64 | 1 | 2 | 1 | 1 | 1 | Scanned |" in summary
-    assert "| linux/arm64 | 0 | 0 | 0 | 0 | 0 | Scanned |" in summary
+    assert "| linux/amd64 | VEX-filtered | 1 | 2 | 1 | 1 | 1 |" in summary
+    assert "| linux/arm64 | VEX-filtered | 0 | 0 | 0 | 0 | 0 |" in summary
+    assert "| linux/amd64 | Suppressed (raw - filtered) | 0 | 1 | 0 | 0 | 0 |" in summary
     assert summary in log
     assert "Package findings for linux/amd64\n" in log
     assert "Critical\tCVE-2026-1000\tfixture-package\t1.0" in log
     assert "Package findings for linux/arm64\nNo findings." in log
+    payload = json.loads((tmp_path / "scout-check.json").read_text())
+    assert payload["name"] == "Docker Scout vulnerabilities"
+    assert payload["head_sha"] == HEAD_SHA != SOURCE_SHA
+    assert payload["conclusion"] == "neutral"
+    assert payload["output"]["title"] == "amd64: 1C 2H 1M 1L 1U | arm64: 0C 0H 0M 0L 0U"
+    assert (tmp_path / "api-call").read_text().strip() == (
+        f"api --method POST repos/{REPOSITORY}/check-runs --input scout-check.json"
+    )
 
 
-@pytest.mark.parametrize("cause", ["credentials", "vex", "cves", "invalid-report"])
+def test_scout_layout_uses_config_when_manifest_descriptor_omits_platform(tmp_path: Path) -> None:
+    env = _scout_environment(tmp_path, {}, platform_metadata=False)
+    result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
+    assert result.returncode == 0, result.stderr
+    copied = json.loads((Path(env["RUNNER_TEMP"]) / "scanned-index.json").read_text())
+    assert len(copied["manifests"]) == 1
+    assert "platform" not in copied["manifests"][0]
+    assert "attestation-manifest" not in json.dumps(copied)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "available"),
+    [
+        ({}, True),
+        ({"mediaType": "application/vnd.oci.image.manifest.v1+json"}, False),
+        ({"mediaType": None}, False),
+    ],
+)
+def test_scout_layout_index_media_type_is_optional_but_validated(
+    tmp_path: Path, metadata: dict[str, object], available: bool
+) -> None:
+    env = _scout_environment(tmp_path, {})
+    fixture = tmp_path / "input.json"
+    fixture.write_text(json.dumps(_sarif_report(["High"])))
+    env.update(PR_SCOUT_PREVIEW="true", TEST_REPORT=str(fixture), TEST_INDEX_METADATA=json.dumps(metadata))
+
+    result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
+
+    assert result.returncode == 0, result.stderr
+    temp = Path(env["RUNNER_TEMP"])
+    report = temp / "scout-preview"
+    if available:
+        for filename in ("cves.json", "cves-raw.json"):
+            assert json.loads((report / filename).read_text()) == json.loads(fixture.read_text())
+        assert (report / "comparison.json").exists()
+        for filename in ("scanned-index.json", "compared-index.json"):
+            index = json.loads((temp / filename).read_text())
+            assert "mediaType" not in index
+            assert len(index["manifests"]) == 1
+            assert "attestation-manifest" not in json.dumps(index)
+    else:
+        assert "::warning title=Scout preview unavailable::" in result.stdout
+        assert not (report / "cves.json").exists()
+        assert not (report / "cves-raw.json").exists()
+        assert not (report / "comparison.json").exists()
+
+
+@pytest.mark.parametrize(
+    "failure", ["scan-layout", "ambiguous-layout", "attestation-layout", "wrong-platform", "config-mismatch"]
+)
+def test_invalid_scan_layout_warns_and_leaves_pr_report_unavailable(tmp_path: Path, failure: str) -> None:
+    env = _scout_environment(tmp_path, {}, failure=failure)
+    env.update(PR_SCOUT_PREVIEW="true", COMPARE_BETA="false")
+
+    result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
+
+    assert result.returncode == 0, result.stderr
+    assert (
+        "::warning title=Scout preview unavailable::Could not isolate one non-attestation OCI manifest" in result.stdout
+    )
+    report = Path(env["RUNNER_TEMP"]) / "scout-preview"
+    assert not (report / "cves.json").exists()
+    assert not (report / "cves-raw.json").exists()
+    calls = Path(env["RUNNER_TEMP"]) / "docker-calls"
+    assert not calls.exists() or "scout cves " not in calls.read_text()
+
+
+@pytest.mark.parametrize("cause", ["credentials", "verification", "cves", "cves-raw.json", "invalid-report"])
 def test_pr_scout_preview_distinguishes_unavailable_scans_from_zero_findings(tmp_path: Path, cause: str) -> None:
     env = _scout_environment(tmp_path, {}, failure=cause)
     fixture = tmp_path / "input.json"
-    fixture.write_text('{"scan":{"status":"success"},"vulnerabilities":null}')
+    fixture.write_text('{"version":"2.1.0","runs":[]}')
     env.update(PR_SCOUT_PREVIEW="true", COMPARE_BETA="false", TEST_REPORT=str(fixture))
     if cause == "credentials":
         env["DOCKER_SCOUT_HUB_PASSWORD"] = ""
-    elif cause == "vex":
-        env["TEST_VEX_FAIL"] = "true"
+    elif cause == "verification":
+        (Path(env["RUNNER_TEMP"]) / "scout-preview/verification.json").write_text('{"status":"failed"}')
     result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
     assert result.returncode == 0, result.stderr
     reports = tmp_path / "reports"
     reports.mkdir()
     report = Path(env["RUNNER_TEMP"]) / "scout-preview"
-    if cause != "invalid-report":
+    if cause not in ("invalid-report", "cves-raw.json"):
         assert not (report / "cves.json").exists()
     report.rename(reports / "scout-preview-linux-amd64")
     (reports / "scout-preview-linux-arm64").mkdir()
-    (reports / "scout-preview-linux-arm64/cves.json").write_text('{"scan":{"status":"success"},"vulnerabilities":[]}')
+    (reports / "scout-preview-linux-arm64/cves.json").write_text(json.dumps(_sarif_report([])))
+    (reports / "scout-preview-linux-arm64/cves-raw.json").write_text(json.dumps(_sarif_report([])))
+    _verification_report(reports / "scout-preview-linux-arm64", "arm64", vex="none")
     summary, log = _preview_report(tmp_path)
-    reason = {
-        "credentials": "no Docker Hub credentials",
-        "vex": "signed runtime-base VEX could not be verified",
-    }.get(cause, "see the Image job")
-    assert f"| linux/amd64 | - | - | - | - | - | Unavailable: {reason} |" in summary
-    assert "| linux/arm64 | 0 | 0 | 0 | 0 | 0 | Scanned |" in summary
+    assert "| linux/amd64 | Unavailable | - | - | - | - | - |" in summary
+    assert "| linux/arm64 | VEX-filtered | 0 | 0 | 0 | 0 | 0 |" in summary
+    assert "No runtime VEX published" in summary
     assert summary in log
     assert "Package findings for linux/amd64" not in log
 
@@ -646,5 +984,393 @@ def test_pr_scout_preview_distinguishes_unavailable_scans_from_zero_findings(tmp
 def test_pr_scout_job_displays_unavailability_when_neither_report_exists(tmp_path: Path) -> None:
     summary, log = _preview_report(tmp_path)
     assert summary in log
-    assert log.count("Unavailable: see the Image job") == 2
+    assert log.count("report or DHI verification unavailable; see the Image job.") == 2
     assert "No findings." not in log
+    payload = json.loads((tmp_path / "scout-check.json").read_text())
+    assert payload["conclusion"] == "neutral"
+    assert payload["output"]["title"] == "amd64: unavailable | arm64: unavailable"
+
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+@pytest.mark.parametrize("bad_checksum", [False, True])
+def test_scout_installation_is_checksum_pinned_and_cleans_downloads(
+    tmp_path: Path, arch: str, bad_checksum: bool
+) -> None:
+    env = _scout_environment(tmp_path, {})
+    env.update(RUNNER_ARCH="X64" if arch == "amd64" else "ARM64", TEST_BAD_CHECKSUM=str(bad_checksum).lower())
+    result = _run_script(_shell("ci.yml", INSTALL_SCOUT), env)
+    assert (result.returncode != 0) == bad_checksum, result.stderr
+    temp = Path(env["RUNNER_TEMP"])
+    checksum, filename = (temp / "checksum-input").read_text().split()
+    assert checksum == env[f"SCOUT_CLI_SHA256_{arch.upper()}"]
+    assert filename.endswith(f"/docker-scout_1.29.0_linux_{arch}.tar.gz")
+    assert not list(temp.glob("scout-install.*"))
+    assert (Path(env["HOME"]) / ".docker/cli-plugins/docker-scout").exists() != bad_checksum
+
+
+def _verifier_environment(tmp_path: Path, arch: str = "amd64", failure: str = "") -> dict[str, str]:
+    env = _scout_environment(tmp_path, {})
+    env.update(PLATFORM=f"linux/{arch}", TEST_VERIFY_FAIL=failure)
+    temp = Path(env["RUNNER_TEMP"])
+    builder = "dhi.io/python:3.14-dev@sha256:" + "b" * 64
+    env["DHI_BASES"] = json.dumps([builder, env["RUNTIME_BASE"]])
+    digest = "c" * 64
+    (temp / "index.json").write_text(
+        json.dumps({"manifests": [{"digest": "sha256:" + digest, "platform": {"os": "linux", "architecture": arch}}]})
+    )
+    (temp / "attestations.json").write_text(
+        json.dumps(
+            [
+                {"predicateType": predicate, "subject": "dhi.io/python@sha256:" + digest}
+                for predicate in ("https://slsa.dev/provenance/v1", "https://openvex.dev/ns/v0.2.0")
+            ]
+        )
+    )
+    (temp / "provenance.json").write_text(
+        json.dumps(
+            {
+                "_type": "https://in-toto.io/Statement/v0.1",
+                "predicateType": "https://slsa.dev/provenance/v1",
+                "subject": [{"name": "pkg:docker/dhi/python@3.14", "digest": {"sha256": digest}}],
+                "predicate": {"buildDefinition": {}},
+            }
+        )
+    )
+    (temp / "vex.json").write_text(
+        json.dumps(
+            {
+                "@context": "https://openvex.dev/ns/v0.2.0",
+                "author": "Docker Scout <scout@docker.com>",
+                "statements": [
+                    {
+                        "vulnerability": {"name": "CVE-fixture"},
+                        "products": [{"@id": "pkg:apk/package"}],
+                        "status": "not_affected",
+                    }
+                ],
+            }
+        )
+    )
+    return env
+
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+@pytest.mark.parametrize("state", ["rekor", "fallback", "no-vex"])
+def test_dhi_verifier_authenticates_all_bases_and_runtime_vex(tmp_path: Path, arch: str, state: str) -> None:
+    env = _verifier_environment(tmp_path, arch, state)
+    temp = Path(env["RUNNER_TEMP"])
+    if state == "no-vex":
+        path = temp / "attestations.json"
+        path.write_text(json.dumps(json.loads(path.read_text())[:1]))
+    result = _run_script(_shell("ci.yml", VERIFY_STEP), env)
+    assert result.returncode == 0, result.stderr
+    evidence = json.loads((temp / "scout-preview/verification.json").read_text())
+    assert evidence["platform"] == f"linux/{arch}"
+    assert evidence["status"] == "verified"
+    assert len(evidence["bases"]) == 2
+    mode = "docker-key" if state == "fallback" else "rekor"
+    assert all(b["provenance"] == mode for b in evidence["bases"])
+    assert all(b["manifest_digest"] == "sha256:" + "c" * 64 for b in evidence["bases"])
+    calls = (temp / "docker-calls").read_text()
+    assert calls.count("scout attest get") == (4 if state == "fallback" else 2)
+    assert "--verify --output" in calls
+    assert ("--skip-tlog" in calls) == (state == "fallback")
+    if state == "no-vex":
+        assert evidence["vex"] == {
+            "status": "none",
+            "verification": "not-applicable",
+            "attestations": 0,
+            "statements": 0,
+        }
+        assert "scout vex get" not in calls
+        assert "publishes no OpenVEX" in result.stdout
+        assert not (temp / "scout-preview/base.vex.json").exists()
+    else:
+        assert evidence["vex"] == {"status": "verified", "verification": mode, "attestations": 1, "statements": 1}
+        assert json.loads((temp / "scout-preview/base.vex.json").read_text())["statements"]
+    if state == "fallback":
+        assert result.stdout.count("::warning title=DHI Rekor fallback::") == 3
+    assert "DHI signature verification" in Path(env["GITHUB_STEP_SUMMARY"]).read_text()
+    assert not list(temp.glob("dhi-verify.*"))
+    assert not (Path(env["HOME"]) / ".docker/scout").exists()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "credentials",
+        "listing",
+        "provenance-signature",
+        "vex-signature",
+        "subject-mismatch",
+        "listed-subject-mismatch",
+        "no-provenance",
+        "invalid-list",
+        "missing-platform",
+        "invalid-provenance",
+        "empty-provenance",
+        "invalid-vex",
+        "empty-vex",
+        "missing-bases",
+        "invalid-bases",
+        "non-dhi-base",
+        "runtime-not-listed",
+    ],
+)
+def test_dhi_verifier_fails_closed_and_cleans_private_state(tmp_path: Path, failure: str) -> None:
+    env = _verifier_environment(tmp_path, failure=failure)
+    temp = Path(env["RUNNER_TEMP"])
+    if failure == "credentials":
+        env["DOCKER_SCOUT_HUB_PASSWORD"] = ""
+    elif failure == "subject-mismatch":
+        path = temp / "provenance.json"
+        data = json.loads(path.read_text())
+        data["subject"][0]["digest"]["sha256"] = "d" * 64
+        path.write_text(json.dumps(data))
+    elif failure == "listed-subject-mismatch":
+        path = temp / "attestations.json"
+        path.write_text(path.read_text().replace("c" * 64, "d" * 64))
+    elif failure == "no-provenance":
+        path = temp / "attestations.json"
+        path.write_text(json.dumps(json.loads(path.read_text())[1:]))
+    elif failure == "invalid-list":
+        (temp / "attestations.json").write_text("{}")
+    elif failure == "missing-platform":
+        (temp / "index.json").write_text('{"manifests":[]}')
+    elif failure in ("invalid-provenance", "empty-provenance"):
+        (temp / "provenance.json").write_text("{}" if failure == "invalid-provenance" else "")
+    elif failure in ("invalid-vex", "empty-vex"):
+        (temp / "vex.json").write_text("{}" if failure == "invalid-vex" else "")
+    elif failure == "missing-bases":
+        env["DHI_BASES"] = "[]"
+    elif failure == "invalid-bases":
+        env["DHI_BASES"] = '{"unexpected":true}'
+    elif failure == "non-dhi-base":
+        env["DHI_BASES"] = json.dumps([env["RUNTIME_BASE"], "alpine:latest"])
+    elif failure == "runtime-not-listed":
+        env["DHI_BASES"] = json.dumps(["dhi.io/python@sha256:" + "f" * 64])
+    result = _run_script(_shell("ci.yml", VERIFY_STEP), env)
+    assert result.returncode != 0
+    assert "::error" in result.stdout
+    assert json.loads((temp / "scout-preview/verification.json").read_text())["status"] == "failed"
+    assert not (temp / "scout-preview/base.vex.json").exists()
+    assert not list(temp.glob("dhi-verify.*"))
+    assert not (Path(env["HOME"]) / ".docker/scout").exists()
+    if failure in ("missing-bases", "invalid-bases", "non-dhi-base", "runtime-not-listed"):
+        assert not (temp / "docker-calls").exists()
+
+
+def test_policy_step_blocks_before_credentials_and_resolves_runtime_aliases(tmp_path: Path) -> None:
+    env = {
+        **os.environ,
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "TEST_PYTHON": sys.executable,
+        "PYTHONPATH": str(ROOT),
+    }
+    script = 'uv() { [[ "$1 $2" == "run python" ]] || return 95; shift 2; "$TEST_PYTHON" "$@"; }\n' + _shell(
+        "ci.yml", "Validate digest-pinned DHI bases"
+    )
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM scratch\n")
+    result = _run_script(script, env, cwd=tmp_path)
+    assert result.returncode != 0
+    assert _outputs(env) == {}
+    base = "dhi.io/python@sha256:" + "a" * 64
+    dockerfile.write_text(f"FROM {base} AS first\nFROM first AS runtime\n")
+    result = _run_script(script, env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert _outputs(env) == {"ref": base, "bases": json.dumps([base], separators=(",", ":"))}
+    assert (tmp_path / "dhi-bases").read_text() == base + "\n"
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "rejected"),
+    [
+        ("FROM --platform=linux/amd64 {base}\n", True),
+        ("# escape=`\nFROM `\n  --platform=linux/amd64 {base}\n", True),
+        ("# escape = `\nFROM {base}\nRUN echo \\\nFROM --platform=linux/amd64 {base}\n", True),
+        ("    # escape = `\nFROM {base}\nRUN echo \\\nFROM --platform=linux/amd64 {base}\n", True),
+        ("# comment \\\nFROM --platform=linux/amd64 {base}\n", True),
+        ("FROM {base}\n", False),
+        ("# FROM --platform=linux/amd64 example:latest\nFROM {base}\n", False),
+        ("FROM {base}\nRUN cat <<EOF\nFROM --platform=linux/amd64 alpine\nEOF\n", False),
+    ],
+)
+def test_ci_rejects_explicit_from_platform_overrides(tmp_path: Path, dockerfile: str, rejected: bool) -> None:
+    (tmp_path / "Dockerfile").write_text(dockerfile.format(base="dhi.io/python@sha256:" + "a" * 64))
+    result = _run_script(
+        'uv() { shift 2; "$TEST_PYTHON" "$@"; }\n' + _shell("ci.yml", "Validate digest-pinned DHI bases"),
+        {
+            **os.environ,
+            "PYTHONPATH": str(ROOT),
+            "TEST_PYTHON": sys.executable,
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(tmp_path / "output"),
+        },
+        cwd=tmp_path,
+    )
+    if rejected:
+        assert result.returncode != 0
+        assert "Explicit FROM --platform overrides are not allowed" in result.stderr
+        assert _outputs({**os.environ, "GITHUB_OUTPUT": str(tmp_path / "output")}) == {}
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("mismatched_alias", [False, True])
+def test_slsa_v02_tag_aliases_must_all_name_the_exact_platform_digest(tmp_path: Path, mismatched_alias: bool) -> None:
+    env = _verifier_environment(tmp_path)
+    temp = Path(env["RUNNER_TEMP"])
+    listing = temp / "attestations.json"
+    listing.write_text(
+        listing.read_text().replace("https://slsa.dev/provenance/v1", "https://slsa.dev/provenance/v0.2")
+    )
+    path = temp / "provenance.json"
+    document = json.loads(path.read_text())
+    document["_type"] = "https://in-toto.io/Statement/v1"
+    document["predicateType"] = "https://slsa.dev/provenance/v0.2"
+    document["subject"].append(
+        {
+            "name": "pkg:docker/dhi/python@3.14-alpine3.24-dev?platform=linux%2Famd64",
+            "digest": {"sha256": ("d" if mismatched_alias else "c") * 64},
+        }
+    )
+    path.write_text(json.dumps(document))
+    result = _run_script(_shell("ci.yml", VERIFY_STEP), env)
+    assert (result.returncode != 0) == mismatched_alias, result.stderr
+    evidence = json.loads((temp / "scout-preview/verification.json").read_text())
+    assert evidence["status"] == ("failed" if mismatched_alias else "verified")
+    if mismatched_alias:
+        assert "does not match the linux/amd64 manifest" in result.stdout
+
+
+def test_no_vex_runs_both_scans_without_a_vex_file(tmp_path: Path) -> None:
+    env = _scout_environment(tmp_path, {})
+    report = Path(env["RUNNER_TEMP"]) / "scout-preview"
+    _verification_report(report, "amd64", vex="none")
+    (report / "base.vex.json").unlink()
+    source = tmp_path / "source.json"
+    source.write_text(json.dumps(_sarif_report([])))
+    env.update(PR_SCOUT_PREVIEW="true", COMPARE_BETA="false", TEST_REPORT=str(source))
+    result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((report / "cves-raw.json").read_text()) == json.loads((report / "cves.json").read_text())
+    calls = (Path(env["RUNNER_TEMP"]) / "docker-calls").read_text()
+    assert calls.count("scout cves") == 2
+    assert "--vex-location" not in calls
+
+
+def _successful_check_reports(tmp_path: Path) -> None:
+    for arch in ("amd64", "arm64"):
+        directory = tmp_path / f"reports/scout-preview-linux-{arch}"
+        directory.mkdir(parents=True)
+        _verification_report(directory, arch, mode="docker-key")
+        for filename in ("cves.json", "cves-raw.json"):
+            (directory / filename).write_text(json.dumps(_sarif_report(["Medium"])))
+
+
+def test_advisory_check_success_and_read_only_token_warning(tmp_path: Path) -> None:
+    _successful_check_reports(tmp_path)
+    summary, log = _preview_report(tmp_path, api_failure=True)
+    payload = json.loads((tmp_path / "scout-check.json").read_text())
+    assert payload["conclusion"] == "success"
+    assert payload["output"]["title"] == "amd64: 0C 0H 1M 0L 0U | arm64: 0C 0H 1M 0L 0U"
+    assert "Docker key; Rekor skipped (fallback)" in summary
+    assert "::warning title=Scout check not published::" in log
+
+
+def test_sarif_counts_package_advisory_pairs_not_results_locations_or_unused_rules(tmp_path: Path) -> None:
+    _successful_check_reports(tmp_path)
+    directory = tmp_path / "reports/scout-preview-linux-amd64"
+    report = json.loads(json.dumps(_sarif_report(["Unknown", "High"])))
+    run = report["runs"][0]
+    rules = run["tool"]["driver"]["rules"]
+    rules[0]["properties"].update(
+        purls=["pkg:apk/namespace/first@1.2", "pkg:apk/namespace/second@3.4"],
+        **{"security-severity": "9.0"},
+    )
+    run["results"] = [run["results"][0], run["results"][0]]
+    for filename in ("cves.json", "cves-raw.json"):
+        (directory / filename).write_text(json.dumps(report))
+    summary, log = _preview_report(tmp_path)
+    payload = json.loads((tmp_path / "scout-check.json").read_text())
+    assert payload["conclusion"] == "success"
+    assert "| linux/amd64 | VEX-filtered | 0 | 0 | 0 | 0 | 2 |" in summary
+    assert log.count("Unknown\tCVE-2026-1000\tnamespace/first\t1.2") == 1
+    assert log.count("Unknown\tCVE-2026-1000\tnamespace/second\t3.4") == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ruleIndex", -1),
+        ("ruleIndex", 1),
+        ("ruleIndex", True),
+        ("ruleId", "different-advisory"),
+        ("purls", []),
+        ("purls", ["not-a-package"]),
+        ("purls", ["pkg:apk/package"]),
+        ("cvssV3_severity", "Novel"),
+        ("invocations", [{"executionSuccessful": False}]),
+        ("results", None),
+        ("rules", None),
+    ],
+)
+def test_malformed_sarif_cannot_produce_a_success(tmp_path: Path, field: str, value: object) -> None:
+    _successful_check_reports(tmp_path)
+    path = tmp_path / "reports/scout-preview-linux-amd64/cves.json"
+    report = json.loads(path.read_text())
+    run = report["runs"][0]
+    if field in ("ruleIndex", "ruleId"):
+        run["results"][0][field] = value
+    elif field in ("purls", "cvssV3_severity"):
+        run["tool"]["driver"]["rules"][0]["properties"][field] = value
+    elif field == "rules":
+        run["tool"]["driver"][field] = value
+    else:
+        run[field] = value
+    path.write_text(json.dumps(report))
+    summary, _ = _preview_report(tmp_path)
+    payload = json.loads((tmp_path / "scout-check.json").read_text())
+    assert payload["conclusion"] == "neutral"
+    assert "| linux/amd64 | Unavailable |" in summary
+
+
+@pytest.mark.parametrize(
+    "bad_report",
+    [
+        {"version": "2.1.0", "runs": []},
+        _sarif_report(["Novel"]),
+        {"scan": {"status": "success"}, "vulnerabilities": []},  # obsolete GitLab schema
+        _sarif_report([]),  # raw less than filtered
+        _sarif_report(["Medium"], "different-package"),  # same totals, different findings
+        [],
+    ],
+)
+def test_bad_or_inconsistent_raw_reports_cannot_produce_a_success(tmp_path: Path, bad_report: object) -> None:
+    _successful_check_reports(tmp_path)
+    (tmp_path / "reports/scout-preview-linux-amd64/cves-raw.json").write_text(json.dumps(bad_report))
+    summary, _ = _preview_report(tmp_path)
+    payload = json.loads((tmp_path / "scout-check.json").read_text())
+    assert payload["conclusion"] == "neutral"
+    assert "amd64: unavailable" in payload["output"]["title"]
+    assert "| linux/amd64 | Unavailable |" in summary
+
+
+def test_findings_are_guarded_in_logs_and_sanitized_and_bounded_in_check_text(tmp_path: Path) -> None:
+    _successful_check_reports(tmp_path)
+    hostile = "::error::not-a-workflow-command <script>alert(1)</script> ```\x1b[0m\npayload"
+    report = _sarif_report(["Medium"] * 1500, hostile)
+    for filename in ("cves.json", "cves-raw.json"):
+        (tmp_path / f"reports/scout-preview-linux-amd64/{filename}").write_text(json.dumps(report))
+    _, log = _preview_report(tmp_path)
+    marker = log.split("::stop-commands::", 1)[1].splitlines()[0]
+    guarded = log.split(f"::stop-commands::{marker}\n", 1)[1].split(f"::{marker}::", 1)[0]
+    assert "::error::not-a-workflow-command" in guarded
+    payload = json.loads((tmp_path / "scout-check.json").read_text())
+    text = payload["output"]["text"]
+    assert len(text.encode("utf-8")) < 65535
+    assert "[Truncated;" in text
+    assert "<script>" not in text and "\x1b" not in text and "```" not in text
+    assert "&lt;script&gt;" in text
