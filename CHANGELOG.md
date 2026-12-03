@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Include only AIS consent permissions required by the selected tests, so
+  optional `ReadPartyPSU` is omitted unless a selected test calls `/party`.
 - Continue the published-beta Docker Scout comparison when signed runtime-base
   VEX retrieval or verification fails for the PR preview.
 - Accept any Docker base image that builds and passes the image checks. CI no

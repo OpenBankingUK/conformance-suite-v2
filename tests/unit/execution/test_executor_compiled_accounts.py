@@ -207,22 +207,7 @@ def test_compiled_ais_manifest_builds_authorised_account_access_setup(tmp_path: 
     assert isinstance(basic_consent_step.request.body, JsonBody)
     assert basic_consent_step.request.body.value == {
         "Data": {
-            "Permissions": [
-                "ReadAccountsBasic",
-                "ReadBalances",
-                "ReadBeneficiariesBasic",
-                "ReadDirectDebits",
-                "ReadOffers",
-                "ReadParty",
-                "ReadPartyPSU",
-                "ReadProducts",
-                "ReadScheduledPaymentsBasic",
-                "ReadStandingOrdersBasic",
-                "ReadStatementsBasic",
-                "ReadTransactionsBasic",
-                "ReadTransactionsCredits",
-                "ReadTransactionsDebits",
-            ],
+            "Permissions": ["ReadAccountsBasic", "ReadBalances"],
         },
         "Risk": {},
     }
@@ -232,23 +217,7 @@ def test_compiled_ais_manifest_builds_authorised_account_access_setup(tmp_path: 
     assert isinstance(detail_consent_step.request.body, JsonBody)
     assert detail_consent_step.request.body.value == {
         "Data": {
-            "Permissions": [
-                "ReadAccountsDetail",
-                "ReadBalances",
-                "ReadBeneficiariesDetail",
-                "ReadDirectDebits",
-                "ReadOffers",
-                "ReadPAN",
-                "ReadParty",
-                "ReadPartyPSU",
-                "ReadProducts",
-                "ReadScheduledPaymentsDetail",
-                "ReadStandingOrdersDetail",
-                "ReadStatementsDetail",
-                "ReadTransactionsCredits",
-                "ReadTransactionsDebits",
-                "ReadTransactionsDetail",
-            ],
+            "Permissions": ["ReadAccountsDetail", "ReadPAN"],
         },
         "Risk": {},
     }
@@ -291,6 +260,44 @@ def test_compiled_ais_manifest_builds_authorised_account_access_setup(tmp_path: 
     detail_resource_step = manifest.steps[detail_resource_index]
     assert isinstance(detail_resource_step, ManifestStep)
     assert detail_resource_step.required_token_id == "ais-account-access-detail"  # noqa: S105 - semantic token id
+
+
+def test_compiled_ais_manifest_includes_read_party_psu_only_for_selected_party_tests(tmp_path: Path) -> None:
+    """AIS consent includes ReadPartyPSU when a selected test calls /party."""
+    from conformance.catalogue import ImplementedEndpoint, TestPlanSpec, compile_test_plan
+    from conformance.catalogues.ais import AIS_ACCOUNTS_TRANSACTIONS_CATALOGUE
+    from conformance.catalogues.read_write_v4_0_1.ais import AIS_V401_ACCOUNTS_TRANSACTIONS_CATALOGUE
+    from conformance.executor import _compiled_plan_to_manifest
+    from conformance.manifest import JsonBody, ManifestStep
+
+    runtime_inputs = {"resourceBaseUrl": "https://resource.example.com"}
+    for catalogue in (AIS_ACCOUNTS_TRANSACTIONS_CATALOGUE, AIS_V401_ACCOUNTS_TRANSACTIONS_CATALOGUE):
+        spec = TestPlanSpec(
+            schema_version="v1",
+            catalogue_key=catalogue.key,
+            security_profile="fapi1-advanced",
+            implemented_endpoints=(
+                ImplementedEndpoint(
+                    method="GET",
+                    path="/open-banking/v4.0/aisp/party",
+                    resource_group="Accounts",
+                ),
+            ),
+            runtime_inputs=runtime_inputs,
+            openapi_document_update=("Update-5" if catalogue.key.specification_version == "4.0.0" else "Baseline"),
+        )
+        compiled_plan = compile_test_plan(catalogue, spec)
+        manifest = _compiled_plan_to_manifest(
+            compiled_plan,
+            runtime_inputs=runtime_inputs,
+            runtime_input_base_dir=tmp_path,
+            runtime_config=RuntimeConfig(discovery_url="https://auth.example.com/.well-known/openid-configuration"),
+        )
+
+        consent_step = next(step for step in manifest.steps if step.id == "ais-at-setup-basic-consent-request")
+        assert isinstance(consent_step, ManifestStep)
+        assert isinstance(consent_step.request.body, JsonBody)
+        assert consent_step.request.body.value == {"Data": {"Permissions": ["ReadPartyPSU"]}, "Risk": {}}
 
 
 def test_compiled_cbpii_manifest_uses_configured_debtor_account(tmp_path: Path) -> None:

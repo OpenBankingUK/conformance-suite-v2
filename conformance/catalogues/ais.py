@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Literal
 
 from conformance.catalogue import (
     AssertionKind,
@@ -21,6 +20,12 @@ from conformance.catalogue import (
     TestCaseApplicability,
     TestCaseRole,
     TestCatalogue,
+)
+from conformance.catalogues.ais_permissions import (
+    AisPermissionProfile as _AisPermissionProfile,
+)
+from conformance.catalogues.ais_permissions import (
+    ais_consent_permissions_for_endpoints,
 )
 from conformance.catalogues.common import open_banking_request_headers_for
 from conformance.catalogues.read_write_v311 import build_v311_catalogue
@@ -93,9 +98,6 @@ _TO_BOOKING_DATE_TIME = RuntimeInputRequirement(
 
 _COMMON_RESOURCE_RUNTIME_REQUIREMENTS = (_RESOURCE_BASE_URL, _ACCESS_TOKEN)
 _ACCOUNT_RESOURCE_RUNTIME_REQUIREMENTS = (_RESOURCE_BASE_URL, _ACCESS_TOKEN, _CONSENTED_ACCOUNT_ID)
-type _AisPermissionProfile = Literal["basic", "detail"]
-"""Legacy AIS permission profile labels used for consent/token binding."""
-
 _AIS_BASIC_RESOURCE_AUTH_ID = "ais-account-access-basic"
 """Semantic authorization id for AIS resource requests using basic read permissions."""
 
@@ -1113,6 +1115,11 @@ def _case(
                 required_token_id=required_token_id,
                 produced_token_id=produced_token_id,
                 authorization_profile=permission_profile if required_token_id is not None else None,
+                required_consent_permissions=(
+                    ais_consent_permissions_for_endpoints(endpoint_refs, permission_profile)
+                    if required_token_id in _AIS_RESOURCE_AUTH_IDS.values()
+                    else ()
+                ),
             ),
         ),
         assertions=assertions,

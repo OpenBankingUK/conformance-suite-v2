@@ -507,6 +507,8 @@ class CatalogueRequestStep:
             ``access_token`` response body field.
         authorization_profile: Optional catalogue-owned profile label used to
             explain which permission set the request token represents.
+        required_consent_permissions: Consent permission codes required by
+            this request, when applicable.
         detached_jws_omit_claims: Open Banking detached-JWS protected-header
             aliases to omit for negative request-signature tests.
         detached_jws_profile: Explicit Open Banking detached-JWS profile to use,
@@ -533,6 +535,7 @@ class CatalogueRequestStep:
     detached_jws_profile: CatalogueDetachedJwsProfile | None = None
     psu_authorization: CataloguePsuAuthorization | None = None
     required_psu_authorization_step_id: str | None = None
+    required_consent_permissions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
