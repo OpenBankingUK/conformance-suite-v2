@@ -10,8 +10,8 @@ must coordinate the settings below with the workflow rollout.
 |---|---|
 | `Check` | CI: full tracked-file secret scan, Ruff including security rules, mypy, offline tests and coverage |
 | `Docker Build` | CI: build and smoke test |
-| `Image (linux/amd64)` | CI: exact amd64 image, evidence and smoke test |
-| `Image (linux/arm64)` | CI: exact arm64 image, evidence and smoke test |
+| `Image (linux/amd64)` | CI: digest-pinned DHI policy, Docker signatures, exact amd64 image, evidence and smoke test |
+| `Image (linux/arm64)` | CI: digest-pinned DHI policy, Docker signatures, exact arm64 image, evidence and smoke test |
 | `code/snyk (Standards)` | Existing external Snyk PR integration |
 | CodeQL | GitHub default setup; required code-scanning results at High or higher |
 
@@ -19,22 +19,48 @@ Snyk reports its own PR status. No Actions or promotion workflow invokes Snyk or
 requires `SNYK_TOKEN`. GitHub secret scanning/push protection, Dependabot updates,
 normal PR reviews, Code Owners, and fork workflow approval policy remain.
 
-Custom blocking Scout, Snyk Container and pip-audit scans, DHI provenance/VEX risk
+Custom blocking vulnerability-threshold Scout, Snyk Container and pip-audit scans, DHI risk
 assessment, exception receipts, promotion rescans, and daily vulnerability-issue
 sync are removed. PR source/dependency checks are **not equivalent** to the
 removed multi-platform OS/container scans or surveillance of published images.
 Existing vulnerability issues and historical reports are not marked fixed or
 deleted; automatic updates stop.
 
-For PRs into `main`, open **Docker Scout preview** from the PR checks and
-expand **View vulnerability report (packages and CVEs)** for the final
-`linux/amd64` and `linux/arm64` images' severity counts and package findings.
-The check applies Docker's signature-verified VEX for the exact pinned runtime
-base on each platform, so findings assessed as not affecting that base are
-filtered just as in a local scan using the same VEX file. An unavailable scan
-or VEX retrieval is labelled separately from a successful scan with no findings.
+Both Image jobs now block before build unless every external FROM base is a
+digest-pinned `dhi.io` image with Docker-signed SLSA provenance bound to the
+platform manifest. Any published runtime VEX must verify too. Full Rekor
+verification is preferred; a failure warns and retries with `--verify
+--skip-tlog`, still verifying Docker's signing key. Invalid signatures, missing
+provenance, subject mismatches, malformed VEX and missing credentials fail
+closed. No published runtime VEX is allowed and reported explicitly; it is
+not the same as failing to retrieve or verify a published document.
+The same Dockerfile parser rejects all explicit `FROM --platform` overrides,
+including continued instructions and whitespace variants of parser directives.
+Policy/version preparation runs in a separate secret-free Plan job. Image jobs
+run only system/pinned tooling and isolated inline Python until Docker/Scout and
+temporary Skopeo credentials have been removed; repository dependencies and
+scripts run afterward. Workflow changes still need trusted review and registry
+tokens must remain least-privilege.
+
+For PRs into `main`, open **Docker Scout vulnerabilities**. Its title contains
+VEX-filtered counts for both final runtime images. Details include raw and
+filtered counts from separate scans, suppressed counts (raw minus filtered),
+VEX/Rekor status and sanitized package findings. Counts come from Docker Scout's
+own indexing of the PR image; the scan-only OCI layout excludes BuildKit's
+attestation manifests and SBOM. Any Critical/High finding or
+unavailable platform report yields **neutral**; otherwise **success**. Unknown
+schemas or incomplete scans never produce zero counts. Raw/filtered JSON uses
+Scout SARIF 2.1.0 rather than the crashing GitLab formatter; counts de-duplicate
+package/advisory pairs from result-linked rules, not result locations.
+Download those reports and verification artifacts, retained seven days, for full evidence.
+The **Docker Scout preview** job also displays counts and guarded package logs.
+Only that job requests `checks: write`, posting against the PR head SHA rather
+than the merge SHA used for the build. Read-only fork/Dependabot tokens warn
+if check creation is refused; the job summary and artifacts remain available.
 `Image (linux/amd64)` still shows the **Docker Scout impact** comparison with
 the published `2.0.0-beta-latest` and whether the runtime base digest changed.
+Both sides now use Scout indexing without attested SBOMs; the published tag is
+resolved to an immutable digest recorded alongside the comparison artifact.
 Neither Scout report is a merge or publication requirement. See
 [CI/CD Strategy §3.2](CICD_STRATEGY.md#docker-scout-results-on-published-images)
 for why published Scout results often stay the same between betas.
@@ -59,8 +85,9 @@ covering the `libexpat1` High findings. This behavior is not universal: for
 `2.0.0-beta.27` on `linux/amd64`, the registry scan did apply the DHI VEX
 statement marking musl CVE-2026-107891 as `not_affected`. The PR preview now
 fetches and verifies the signed VEX for its exact runtime base and supplies it
-to the archive scan; if it cannot verify that document, the platform result is
-reported as unavailable rather than showing unfiltered counts.
+to the archive scan. Failure to verify a published document now blocks the
+Image job. A confirmed absence of VEX is allowed, and both scans run without
+base VEX filtering.
 
 Scout also ignores a VEX document embedded in the image filesystem when the
 image has attestations, as ours do, so a Dockerfile change cannot fix this.
@@ -79,12 +106,23 @@ approval. To evaluate it, use a published preview image:
      registry://dhi.io/python:3.15-alpine3.23@sha256:<runtime-base-digest>
    ```
 
+   If full verification fails, retry with `--verify --skip-tlog`. This still
+   verifies Docker's key: [DHI attestations may lack public Rekor entries](https://docs.docker.com/dhi/how-to/verify/#handle-missing-transparency-log-entries).
+   Do not remove `--verify` to work around an invalid signature.
+
 2. Confirm the effect locally, without changing the registry:
 
    ```bash
-   docker scout cves --platform linux/amd64 --vex-location base-amd64.vex.json \
-     registry://openbanking/conformance-suite-v2:<preview-version>
+   skopeo copy --override-os linux --override-arch amd64 --preserve-digests \
+     docker://openbanking/conformance-suite-v2:<preview-version> \
+     oci:preview-scan:scan
+   docker scout cves --platform linux/amd64 --only-vex-affected \
+     --vex-location base-amd64.vex.json oci-dir://preview-scan
    ```
+
+   The single-platform copy excludes BuildKit attestations so Scout indexes the
+   image instead of reusing its attested SBOM. CI additionally validates the
+   original index graph to reject ambiguous platform matches.
 
 3. Only after approval, attach it to that preview image with credentials that
    can write to the repository, then check Docker Hub's view of the image:
@@ -115,6 +153,10 @@ actors, strict checks, and other branch protections:
 Do not leave a required check whose producer has been deleted, invent an
 always-successful replacement, or drop Snyk when it is missing. Repair the
 integration's branch coverage instead.
+
+Do **not** make `Docker Scout vulnerabilities` or `Docker Scout preview`
+required. DHI authenticity is enforced by the existing required Image jobs,
+not by the advisory vulnerability check. This change does not edit rulesets.
 
 ## Publishing environments
 

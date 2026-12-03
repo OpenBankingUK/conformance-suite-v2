@@ -194,49 +194,51 @@ _AIS_PERMISSION_PROFILE_TOKEN_IDS = {
 }
 """Semantic token ids keyed by AIS legacy permission profile."""
 
+_AIS_BASIC_ACCOUNT_ACCESS_CONSENT_PERMISSIONS = (
+    "ReadAccountsBasic",
+    "ReadBalances",
+    "ReadBeneficiariesBasic",
+    "ReadDirectDebits",
+    "ReadOffers",
+    "ReadParty",
+    "ReadPartyPSU",
+    "ReadProducts",
+    "ReadScheduledPaymentsBasic",
+    "ReadStandingOrdersBasic",
+    "ReadStatementsBasic",
+    "ReadTransactionsBasic",
+    "ReadTransactionsCredits",
+    "ReadTransactionsDebits",
+)
+"""Ordered consent permission codes for the legacy basic AIS profile."""
+
 _AIS_BASIC_ACCOUNT_ACCESS_CONSENT_BODY: JsonObject = {
-    "Data": {
-        "Permissions": [
-            "ReadAccountsBasic",
-            "ReadBalances",
-            "ReadBeneficiariesBasic",
-            "ReadDirectDebits",
-            "ReadOffers",
-            "ReadParty",
-            "ReadPartyPSU",
-            "ReadProducts",
-            "ReadScheduledPaymentsBasic",
-            "ReadStandingOrdersBasic",
-            "ReadStatementsBasic",
-            "ReadTransactionsBasic",
-            "ReadTransactionsCredits",
-            "ReadTransactionsDebits",
-        ],
-    },
+    "Data": {"Permissions": list(_AIS_BASIC_ACCOUNT_ACCESS_CONSENT_PERMISSIONS)},
     "Risk": {},
 }
 """AIS account-access-consent payload matching the legacy basic permission profile."""
 
+_AIS_DETAIL_ACCOUNT_ACCESS_CONSENT_PERMISSIONS = (
+    "ReadAccountsDetail",
+    "ReadBalances",
+    "ReadBeneficiariesDetail",
+    "ReadDirectDebits",
+    "ReadOffers",
+    "ReadPAN",
+    "ReadParty",
+    "ReadPartyPSU",
+    "ReadProducts",
+    "ReadScheduledPaymentsDetail",
+    "ReadStandingOrdersDetail",
+    "ReadStatementsDetail",
+    "ReadTransactionsCredits",
+    "ReadTransactionsDebits",
+    "ReadTransactionsDetail",
+)
+"""Ordered consent permission codes for the legacy detail AIS profile."""
+
 _AIS_DETAIL_ACCOUNT_ACCESS_CONSENT_BODY: JsonObject = {
-    "Data": {
-        "Permissions": [
-            "ReadAccountsDetail",
-            "ReadBalances",
-            "ReadBeneficiariesDetail",
-            "ReadDirectDebits",
-            "ReadOffers",
-            "ReadPAN",
-            "ReadParty",
-            "ReadPartyPSU",
-            "ReadProducts",
-            "ReadScheduledPaymentsDetail",
-            "ReadStandingOrdersDetail",
-            "ReadStatementsDetail",
-            "ReadTransactionsCredits",
-            "ReadTransactionsDebits",
-            "ReadTransactionsDetail",
-        ],
-    },
+    "Data": {"Permissions": list(_AIS_DETAIL_ACCOUNT_ACCESS_CONSENT_PERMISSIONS)},
     "Risk": {},
 }
 """AIS account-access-consent payload matching the legacy detail permission profile."""
@@ -639,6 +641,7 @@ def _compiled_plan_to_manifest(
                     manifest_step = _ais_profile_consent_step(
                         request_step,
                         profile=profile,
+                        compiled_plan=compiled_plan,
                         runtime_inputs=runtime_inputs,
                         runtime_input_base_dir=runtime_input_base_dir,
                         runtime_config=runtime_config,
@@ -1069,6 +1072,7 @@ def _ais_profile_consent_step(
     request_step: CatalogueRequestStep,
     *,
     profile: str,
+    compiled_plan: CompiledTestPlan,
     runtime_inputs: Mapping[str, JsonValue],
     runtime_input_base_dir: Path,
     runtime_config: RuntimeConfig | None,
@@ -1109,7 +1113,7 @@ def _ais_profile_consent_step(
                 generated_header_values=_catalogue_generated_header_values(request_step),
                 generated_runtime_values=generated_runtime_values,
             ),
-            body=JsonBody(value=_AIS_ACCOUNT_ACCESS_CONSENT_BODIES[profile]),
+            body=JsonBody(value=_compiled_plan_ais_consent_body(compiled_plan, profile)),
             detached_jws=DetachedJwsPolicy(source="fapi-signing"),
         ),
         assertions=(HttpStatusAssertion(type="http_status", expected=201),),
@@ -1118,6 +1122,50 @@ def _ais_profile_consent_step(
         phase="setup",
         required_token_id=request_step.required_token_id,
     )
+
+
+def _compiled_plan_ais_consent_body(compiled_plan: CompiledTestPlan, profile: str) -> JsonObject:
+    """Build an AIS account-access consent body from selected test permissions.
+
+    Args:
+        compiled_plan: Selected test plan whose protected requests require the
+            consent permissions.
+        profile: Basic or detail legacy AIS permission profile.
+
+    Returns:
+        Profile-specific account-access consent body with only required
+        permissions, retaining the profile's catalogue ordering.
+
+    Raises:
+        ValueError: If a selected request requires a permission absent from the
+            legacy profile or has no mapped consent permissions.
+    """
+    token_id = _AIS_PERMISSION_PROFILE_TOKEN_IDS[profile]
+    required_permissions = {
+        permission
+        for test_case in compiled_plan.test_cases
+        for request_step in test_case.request_steps
+        if request_step.required_token_id == token_id
+        for permission in request_step.required_consent_permissions
+    }
+    if not required_permissions:
+        raise ValueError(f"Selected AIS {profile} requests have no consent permission mapping")
+
+    permission_order = (
+        _AIS_BASIC_ACCOUNT_ACCESS_CONSENT_PERMISSIONS
+        if profile == "basic"
+        else _AIS_DETAIL_ACCOUNT_ACCESS_CONSENT_PERMISSIONS
+    )
+    unknown_permissions = required_permissions.difference(permission_order)
+    if unknown_permissions:
+        raise ValueError(
+            f"Selected AIS {profile} requests require unsupported consent permissions: "
+            f"{', '.join(sorted(unknown_permissions))}"
+        )
+    return {
+        "Data": {"Permissions": [permission for permission in permission_order if permission in required_permissions]},
+        "Risk": {},
+    }
 
 
 def _compiled_plan_requires_cbpii_consent_authorization(compiled_plan: CompiledTestPlan) -> bool:
