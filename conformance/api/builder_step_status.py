@@ -40,6 +40,7 @@ from conformance.api.builder_wizard import (
     security_config_form_initial,
     stored_security_credentials,
 )
+from conformance.api.plan_import_recovery import invalid_inline_credential_messages
 from conformance.catalogue import CatalogueError, PlanDocumentBoundary
 from conformance.credentials import CredentialMaterial
 from conformance.json_types import JsonValue
@@ -393,7 +394,7 @@ def builder_step_issues(draft: BuilderDraft) -> dict[BuilderStepId, tuple[str, .
             case "discovery":
                 issues["discovery"] = _discovery_issues(draft)
             case "security":
-                issues["security"] = _security_issues(draft)
+                issues["security"] = (*_security_issues(draft), *invalid_inline_credential_messages(draft))
             case _:
                 pass
     return issues

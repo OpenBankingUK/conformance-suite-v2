@@ -17,6 +17,7 @@ from conformance.api.builder_draft_store import SessionBuilderDraftStore
 from conformance.api.builder_wizard import EndpointOption, catalogue_scope_hierarchy, endpoint_capability_value
 from conformance.api.run_store import run_store
 from conformance.catalogue import PlanDocumentBoundary
+from conformance.credentials import MAX_INLINE_CREDENTIAL_BYTES
 from conformance.http import JsonHttpResponse
 from conformance.ozone_client import DiscoveryDocument
 from tests.support.run_config import RUN_READY_SECURITY_ENVIRONMENT
@@ -1739,6 +1740,67 @@ class TestBuilderInDraftImportAndLiveApply:
         response = client.post(f"/builder/{draft_id}/import/", data={"plan_json": json.dumps({"schemaVersion": "1.0"})})
 
         assert response["Location"] == f"/builder/{draft_id}/catalogue/"
+
+    @patch("conformance.api.ui_views._fetch_discovery_metadata", return_value={})
+    @patch("conformance.api.ui_views.start_run")
+    def test_in_draft_upload_with_blank_signing_pem_can_be_repaired_on_security(
+        self, mock_start_run: Mock, _mock_discovery: Mock
+    ) -> None:
+        client = Client()
+        draft_id = self._imported_draft(client)
+        root = f"/builder/{draft_id}"
+        plan = _valid_import_plan()
+        security = plan["securityEnvironment"]
+        path = security.pop("signingCertificatePath")
+        security["signingCertificatePem"] = " \r\n"
+        security["clientId"] = "client-from-upload"
+        upload = SimpleUploadedFile("plan.json", json.dumps(plan).encode(), content_type="application/json")
+
+        response = client.post(f"{root}/import/?from=review", {"plan_file": upload}, follow=True)
+
+        assert response.redirect_chain == [(f"{root}/review/", 302)]
+        assert response.status_code == 200
+        assert (
+            b"securityEnvironment.signingCertificatePem: Inline credential material must not be empty"
+            in response.content
+        )
+        assert client.post(f"{root}/launch/").status_code == 400
+        mock_start_run.assert_not_called()
+        security_page = client.get(f"{root}/config/security/")
+        assert security_page.status_code == 200
+        saved = client.post(
+            f"{root}/config/security/",
+            _rendered_form_data(security_page.content.decode(), signing_certificate_path=path),
+        )
+        assert saved.status_code == 302
+        review = client.get(f"{root}/review/")
+        assert b"Ready to launch from this reviewed plan." in review.content
+        assert b"Import warnings" not in review.content
+        repaired = json.loads(_rendered_form_data(review.content.decode())["plan_json"])["securityEnvironment"]
+        assert repaired["clientId"] == "client-from-upload"
+        assert repaired["signingCertificatePath"] == path
+        assert "signingCertificatePem" not in repaired
+
+    @patch("conformance.api.ui_views.start_run")
+    def test_unusable_optional_credential_blocks_launch_until_removed(self, mock_start_run: Mock) -> None:
+        client = Client()
+        plan = _valid_import_plan()
+        plan["securityEnvironment"]["mtls"] = {"caBundlePem": "x" * (MAX_INLINE_CREDENTIAL_BYTES + 1)}
+        response = client.post("/builder/import/", {"plan_json": json.dumps(plan)})
+        root = f"/builder/{_draft_id_from_builder_redirect(response['Location'])}"
+
+        review = client.get(f"{root}/review/")
+        assert review.status_code == 200
+        assert b"securityEnvironment.mtls.caBundlePem: Inline credential material must not exceed" in review.content
+        assert b"Resolve review blockers before launch." in review.content
+        assert client.post(f"{root}/launch/").status_code == 400
+        mock_start_run.assert_not_called()
+
+        del plan["securityEnvironment"]["mtls"]["caBundlePem"]
+        corrected = client.post(f"{root}/review/apply/", {"plan_json": json.dumps(plan)})
+        assert corrected.status_code == 200
+        assert b"Ready to launch from this reviewed plan." in corrected.content
+        assert b"Import warnings" not in corrected.content
 
     def test_in_draft_import_rejects_non_object_and_keeps_draft(self) -> None:
         """Text that is not a JSON object is rejected and the draft is unchanged."""

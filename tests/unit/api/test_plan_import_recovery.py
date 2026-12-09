@@ -21,6 +21,7 @@ from conformance.api.plan_import_recovery import (
     reconcile_draft_after_builder_save,
     recover_draft_from_plan_json,
 )
+from conformance.credentials import MAX_INLINE_CREDENTIAL_BYTES
 from conformance.json_types import JsonValue
 from conformance.test_plan_validation import redact_sensitive_plan_json, validate_test_plan_for_load
 
@@ -152,6 +153,40 @@ def test_schema_invalid_field_messages_do_not_echo_imported_values() -> None:
         "'private_key_jwt', 'tls_client_auth', 'client_secret_jwt', 'client_secret_basic'"
     )
     assert all(marker not in issue.message for issue in draft.import_issues)
+
+
+def test_unusable_inline_credentials_are_preserved_outside_active_draft_fields() -> None:
+    plan = _dcr_plan()
+    mtls = {"enabled": True, "certificatePem": "", "privateKeyPem": "\r\n "}
+    plan["securityEnvironment"]["mtls"] = mtls
+    plan["securityEnvironment"]["signingPrivateKeyPem"] = " \t"
+    oversized = "not-credential-material:" + "x" * MAX_INLINE_CREDENTIAL_BYTES
+    registration = plan["dynamicClientRegistration"]
+    registration["softwareStatementAssertion"] = oversized
+
+    draft = _recover(plan)
+
+    assert draft.security_environment == {
+        "discoveryUrl": plan["securityEnvironment"]["discoveryUrl"],
+        "clientAuthMethod": "private_key_jwt",
+        "mtls": {"enabled": True},
+    }
+    assert draft.dynamic_client_registration == {"registrationAudience": registration["registrationAudience"]}
+    assert draft.unrepresented_plan_fields == {
+        "securityEnvironment": {
+            "signingPrivateKeyPem": " \t",
+            "mtls": {"certificatePem": "", "privateKeyPem": "\r\n "},
+        },
+        "dynamicClientRegistration": {"softwareStatementAssertion": oversized},
+    }
+    for path in (
+        "securityEnvironment.signingPrivateKeyPem",
+        "securityEnvironment.mtls.certificatePem",
+        "securityEnvironment.mtls.privateKeyPem",
+        "dynamicClientRegistration.softwareStatementAssertion",
+    ):
+        assert _issue(draft, path).kind == "invalid"
+    assert all("not-credential-material" not in issue.message for issue in draft.import_issues)
 
 
 def test_scope_items_are_recovered_individually() -> None:
