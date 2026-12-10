@@ -43,6 +43,7 @@ from conformance.catalogue import (
     parse_test_plan_document,
     validate_canonical_security_environment,
 )
+from conformance.credentials import CredentialError, normalise_inline_material
 from conformance.execution_settings import ExecutionSettingsError, parse_execution_settings
 from conformance.json_types import JsonObject, JsonValue
 from conformance.specification_registry import (
@@ -208,24 +209,24 @@ _SCOPE_KEYS: tuple[str, ...] = ("resourceGroups", "endpoints")
 _EXECUTION_MODES: frozenset[str] = frozenset({"certification", "development"})
 """Canonical ``executionMode`` values."""
 
-_SECURITY_ENVIRONMENT_CONFLICTS: tuple[tuple[str, str], ...] = (
-    ("signingCertificatePath", "signingCertificatePem"),
-    ("signingPrivateKeyPath", "signingPrivateKeyPem"),
-)
-"""Mutually exclusive file-reference/inline-PEM pairs in ``securityEnvironment``."""
+_CREDENTIAL_PAIRS: dict[tuple[str, ...], tuple[tuple[str, str], ...]] = {
+    ("securityEnvironment",): (
+        ("signingCertificatePath", "signingCertificatePem"),
+        ("signingPrivateKeyPath", "signingPrivateKeyPem"),
+    ),
+    ("securityEnvironment", "mtls"): (
+        ("certificatePath", "certificatePem"),
+        ("privateKeyPath", "privateKeyPem"),
+        ("caBundlePath", "caBundlePem"),
+    ),
+    ("dynamicClientRegistration",): (
+        ("softwareStatementAssertionPath", "softwareStatementAssertion"),
+        ("signingCertificatePath", "signingCertificatePem"),
+    ),
+}
+"""Mutually exclusive path and inline keys for each canonical credential."""
 
-_MTLS_CONFLICTS: tuple[tuple[str, str], ...] = (
-    ("certificatePath", "certificatePem"),
-    ("privateKeyPath", "privateKeyPem"),
-    ("caBundlePath", "caBundlePem"),
-)
-"""Mutually exclusive file-reference/inline-PEM pairs in ``securityEnvironment.mtls``."""
-
-_DCR_CONFLICTS: tuple[tuple[str, str], ...] = (
-    ("softwareStatementAssertionPath", "softwareStatementAssertion"),
-    ("signingCertificatePath", "signingCertificatePem"),
-)
-"""Mutually exclusive pairs in ``dynamicClientRegistration``."""
+_INLINE_CREDENTIAL_REFS = frozenset((*ref, inline) for ref, pairs in _CREDENTIAL_PAIRS.items() for _, inline in pairs)
 
 _OPENAPI_UPDATE_KEY = "openApiDocumentUpdate"
 """Canonical ``specification`` key selecting the Read/Write OpenAPI document update."""
@@ -387,6 +388,15 @@ def recover_draft_from_plan_json(raw_plan: Mapping[str, JsonValue], *, draft: Bu
         draft.with_unrepresented_plan_fields(unrepresented_plan_fields=recovery.overlay)
         .with_import_issues(import_issues=tuple(recovery.issues))
         .with_steps_saved(*BUILDER_STEP_IDS)
+    )
+
+
+def invalid_inline_credential_messages(draft: BuilderDraft) -> tuple[str, ...]:
+    """Return blockers for imported credentials excluded from the active security form."""
+    return tuple(
+        issue.message
+        for issue in draft.import_issues
+        if issue.kind == "invalid" and issue.ref in _INLINE_CREDENTIAL_REFS
     )
 
 
@@ -668,7 +678,6 @@ def _recover_security_environment(raw_plan: Mapping[str, JsonValue], recovery: _
         base_ref=("securityEnvironment",),
         properties={key: value for key, value in properties.items() if key != "mtls"},
         allow_unknown=False,
-        conflicts=_SECURITY_ENVIRONMENT_CONFLICTS,
         skip_keys=frozenset({"mtls"}),
         semantic_check=_security_environment_field_error,
     )
@@ -682,7 +691,6 @@ def _recover_security_environment(raw_plan: Mapping[str, JsonValue], recovery: _
                 base_ref=("securityEnvironment", "mtls"),
                 properties=_object_properties(mtls_properties),
                 allow_unknown=False,
-                conflicts=_MTLS_CONFLICTS,
             )
         else:
             recovery.keep(
@@ -823,7 +831,6 @@ def _recover_dynamic_client_registration(
         base_ref=("dynamicClientRegistration",),
         properties=_schema_properties("dynamicClientRegistration"),
         allow_unknown=False,
-        conflicts=_DCR_CONFLICTS,
     )
     if family == "OBL_DCR":
         preserved = recovery.overlay.get("dynamicClientRegistration")
@@ -867,7 +874,6 @@ def _recover_metadata(raw_plan: Mapping[str, JsonValue], recovery: _Recovery) ->
         base_ref=("metadata",),
         properties=_schema_properties("metadata"),
         allow_unknown=True,
-        conflicts=(),
     )
 
 
@@ -1107,7 +1113,6 @@ def _recover_fields(
     base_ref: tuple[str, ...],
     properties: Mapping[str, JsonValue],
     allow_unknown: bool,
-    conflicts: tuple[tuple[str, str], ...],
     skip_keys: frozenset[str] = frozenset(),
     semantic_check: Callable[[str, JsonValue], str | None] | None = None,
 ) -> JsonObject:
@@ -1119,8 +1124,6 @@ def _recover_fields(
         base_ref: Object-key path of ``raw_object`` in the plan.
         properties: Canonical JSON Schema property definitions.
         allow_unknown: Whether keys outside ``properties`` are valid.
-        conflicts: Mutually exclusive key pairs; both are preserved in the
-            overlay when both are present.
         skip_keys: Keys handled by the caller.
         semantic_check: Optional extra per-field validation.
 
@@ -1149,14 +1152,31 @@ def _recover_fields(
             recovery.keep(ref, value, kind="invalid", message=message)
             continue
         recovered[key] = _copy_json_value(value)
-    for first, second in conflicts:
-        if first in recovered and second in recovered:
-            for key in (first, second):
+    for path_key, inline_key in _CREDENTIAL_PAIRS.get(base_ref, ()):
+        if path_key in recovered and inline_key in recovered:
+            for key in (path_key, inline_key):
                 recovery.keep(
                     (*base_ref, key),
                     recovered.pop(key),
                     kind="invalid",
-                    message=f"{location}: supply either {first} or {second}, not both.",
+                    message=f"{location}: supply either {path_key} or {inline_key}, not both.",
+                )
+        elif isinstance(inline := recovered.get(inline_key), str):
+            try:
+                normalise_inline_material(inline)
+            except UnicodeEncodeError:
+                recovery.keep(
+                    (*base_ref, inline_key),
+                    recovered.pop(inline_key),
+                    kind="invalid",
+                    message=f"{location}.{inline_key}: inline credential contains invalid Unicode text.",
+                )
+            except CredentialError as error:
+                recovery.keep(
+                    (*base_ref, inline_key),
+                    recovered.pop(inline_key),
+                    kind="invalid",
+                    message=f"{location}.{inline_key}: {error}.",
                 )
     return recovered
 
@@ -1230,19 +1250,22 @@ def _prune_builder_owned(
         return
     if keys is not None:
         builder_value = {key: value for key, value in builder_value.items() if key in keys}
-    pruned = _prune_object(overlay_value, builder_value)
+    pruned = _prune_object(overlay_value, builder_value, (section,))
     if pruned:
         overlay[section] = pruned
     else:
         del overlay[section]
 
 
-def _prune_object(overlay: Mapping[str, JsonValue], builder: Mapping[str, JsonValue]) -> JsonObject:
+def _prune_object(
+    overlay: Mapping[str, JsonValue], builder: Mapping[str, JsonValue], ref: tuple[str, ...]
+) -> JsonObject:
     """Return overlay entries that the builder does not produce.
 
     Args:
         overlay: Overlay object.
         builder: Builder-generated object at the same path.
+        ref: Canonical path to the object.
 
     Returns:
         Remaining overlay entries.
@@ -1254,9 +1277,15 @@ def _prune_object(overlay: Mapping[str, JsonValue], builder: Mapping[str, JsonVa
             continue
         builder_value = builder[key]
         if isinstance(value, dict) and isinstance(builder_value, dict):
-            nested = _prune_object(value, builder_value)
+            nested = _prune_object(value, builder_value, (*ref, key))
             if nested:
                 remaining[key] = nested
+    # A replacement file reference also resolves the unusable inline form (and vice versa).
+    for path_key, inline_key in _CREDENTIAL_PAIRS.get(ref, ()):
+        if path_key in builder:
+            remaining.pop(inline_key, None)
+        if inline_key in builder:
+            remaining.pop(path_key, None)
     return remaining
 
 

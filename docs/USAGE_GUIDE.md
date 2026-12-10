@@ -187,7 +187,11 @@ always saves what you entered, even if it is incomplete. Steps are marked
 complete (✓) or needing attention (!). **Import plan**, beside **Main menu** on
 every builder page, loads a test plan JSON file or pasted JSON into the current
 draft (after a **Replace current plan?** confirmation if the draft already has
-values). After a run, **Main menu** on the run screen returns you to the choice
+values). If an inline credential is blank or too large, the builder keeps the
+other fields and Review names the credential that needs attention. Replace it
+on the security step or edit the plan JSON; remove the field if it is optional.
+Launch remains blocked until the issue is resolved.
+After a run, **Main menu** on the run screen returns you to the choice
 between building and importing a plan.
 
 The UI shows generated tests, counts, source traceability, runtime/auth
