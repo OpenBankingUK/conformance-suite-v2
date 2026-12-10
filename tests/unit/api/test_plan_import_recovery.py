@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -187,6 +188,23 @@ def test_unusable_inline_credentials_are_preserved_outside_active_draft_fields()
     ):
         assert _issue(draft, path).kind == "invalid"
     assert all("not-credential-material" not in issue.message for issue in draft.import_issues)
+
+
+def test_inline_credential_with_lone_surrogate_is_preserved_with_fixed_warning() -> None:
+    """Escaped lone surrogates remain editable without exposing their value in warnings."""
+    plan = _dcr_plan()
+    surrogate = chr(0xD800)
+    plan["securityEnvironment"]["signingPrivateKeyPem"] = surrogate
+
+    recovered = parse_plan_import_text(json.dumps(plan))
+    draft = _recover(recovered)
+
+    unrepresented_security_environment = draft.unrepresented_plan_fields.get("securityEnvironment")
+    assert isinstance(unrepresented_security_environment, dict)
+    assert unrepresented_security_environment.get("signingPrivateKeyPem") == surrogate
+    assert _issue(draft, "securityEnvironment.signingPrivateKeyPem").message == (
+        "securityEnvironment.signingPrivateKeyPem: inline credential contains invalid Unicode text."
+    )
 
 
 def test_scope_items_are_recovered_individually() -> None:

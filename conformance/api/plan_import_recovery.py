@@ -1164,6 +1164,13 @@ def _recover_fields(
         elif isinstance(inline := recovered.get(inline_key), str):
             try:
                 normalise_inline_material(inline)
+            except UnicodeEncodeError:
+                recovery.keep(
+                    (*base_ref, inline_key),
+                    recovered.pop(inline_key),
+                    kind="invalid",
+                    message=f"{location}.{inline_key}: inline credential contains invalid Unicode text.",
+                )
             except CredentialError as error:
                 recovery.keep(
                     (*base_ref, inline_key),

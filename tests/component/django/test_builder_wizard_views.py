@@ -1409,6 +1409,18 @@ class TestBuilderWizardUi:
         assert launch.status_code == 400
         mock_start_run.assert_not_called()
 
+    def test_import_keeps_lone_surrogate_credential_editable_without_http_500(self) -> None:
+        """A JSON-escaped lone surrogate does not make browser import return HTTP 500."""
+        client = Client()
+        plan_document = _valid_import_plan()
+        plan_document["securityEnvironment"]["signingPrivateKeyPem"] = chr(0xD800)
+
+        response = client.post("/builder/import/", data={"plan_json": json.dumps(plan_document)})
+        review = client.get(response["Location"])
+
+        assert response.status_code == 302
+        assert review.status_code == 200
+
     @pytest.mark.parametrize(
         ("plan_json", "message"),
         [
