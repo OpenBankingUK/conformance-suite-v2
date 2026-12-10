@@ -72,7 +72,11 @@ OCI layout. Critical/High findings or unavailable reports are
 neutral, not failures. Read-only tokens may prevent publishing the check;
 the **Docker Scout preview** job summary and SARIF JSON artifacts remain available.
 The published-beta comparison also indexes both images, rather than trusting
-the published image's attested SBOM. Policy/version tooling runs in a separate
+the published image's attested SBOM. It applies the same verified VEX when the
+runtime bases match; otherwise the comparison is explicitly labelled raw audit
+evidence. Push candidate reports use the same VEX filtering as the PR check.
+The applied `base.vex.json` is retained with the PR reports for inspection.
+Policy/version tooling runs in a separate
 secret-free Plan job; Image jobs remove registry/Scout credentials before
 installing repository dependencies or running repository scripts.
 

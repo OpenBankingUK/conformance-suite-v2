@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Align Docker Scout's CI impact comparison and push reports with the PR check's
+  verified VEX filtering. Comparisons apply that VEX only when runtime bases
+  match; other comparisons are explicitly labelled raw audit evidence. Retain
+  the verified VEX document alongside PR scan artifacts.
 - Browser test-plan imports now open for review when an inline credential is
   blank or too large. Valid fields remain editable, and launch stays blocked
   until the credential is corrected or the optional field is removed.

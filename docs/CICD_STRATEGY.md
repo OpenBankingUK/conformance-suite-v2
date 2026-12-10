@@ -262,7 +262,11 @@ A base that publishes no VEX is explicitly reported and scanned without base
 VEX filtering. Download `scout-preview-linux-amd64` or
 `scout-preview-linux-arm64` from the workflow run's artifacts for the full
 `cves-raw.json`, filtered `cves.json` (Scout SARIF 2.1.0), and `verification.json`
-(retained seven days). SARIF avoids Scout 1.29.0's GitLab-report formatter crash.
+(retained seven days), plus the applied `base.vex.json` when the base publishes
+VEX. Read the **VEX-filtered** row as the primary assessment; raw and suppressed
+counts are supporting audit evidence. Zero filtered findings is not a guarantee
+that the application has no vulnerabilities.
+SARIF avoids Scout 1.29.0's GitLab-report formatter crash.
 Counts use result-linked rule severities and package URLs, de-duplicating
 package/advisory pairs rather than counting repeated locations.
 **Unavailable** means the build, credentials, verification evidence or
@@ -285,7 +289,18 @@ candidate with the published `2.0.0-beta-latest` and reports whether the runtime
 base digest differs. Both images are indexed from scan-only OCI layouts;
 neither side reuses BuildKit's attested SBOM. The published tag is resolved once
 to an immutable digest, recorded with `comparison.md` in the amd64 report artifact.
-The PR preview does not need that baseline to succeed.
+When the published image's provenance identifies the same runtime base digest,
+the comparison uses the same verified VEX as the PR report for both images.
+If the runtime base differs or cannot be identified, or candidate verification
+is unavailable, it instead shows a collapsed **raw image comparison (audit
+only; VEX not applied)**. This avoids applying one base's assessment to another.
+The comparison artifact records its mode and assessment explanation too.
+Push-build candidate findings also use the verified VEX; absent published VEX
+is explicitly labelled, while unavailable verification or a failed scan never
+produces assessed candidate counts. The PR preview does not need the published
+baseline to succeed. Registry/CLI views can still differ in inventory, image
+digest, advisory snapshot or automatically discovered VEX; CI does not rewrite
+its counts merely to match those views.
 
 The secret-free **Plan** job runs repository policy/version tooling on a
 separate runner. Image jobs use system tools, isolated inline Python (`-I`)
