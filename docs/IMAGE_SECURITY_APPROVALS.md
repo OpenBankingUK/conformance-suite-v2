@@ -47,12 +47,16 @@ VEX-filtered counts for both final runtime images. Details include raw and
 filtered counts from separate scans, suppressed counts (raw minus filtered),
 VEX/Rekor status and sanitized package findings. Counts come from Docker Scout's
 own indexing of the PR image; the scan-only OCI layout excludes BuildKit's
-attestation manifests and SBOM. Any Critical/High finding or
+attestation manifests and SBOM. **Read VEX-filtered first**: raw and suppressed
+counts are audit evidence, not additional remaining vulnerabilities. Zero
+filtered findings means none remain after the verified assessment, not proof
+that the application is vulnerability-free. Any Critical/High finding or
 unavailable platform report yields **neutral**; otherwise **success**. Unknown
 schemas or incomplete scans never produce zero counts. Raw/filtered JSON uses
 Scout SARIF 2.1.0 rather than the crashing GitLab formatter; counts de-duplicate
 package/advisory pairs from result-linked rules, not result locations.
-Download those reports and verification artifacts, retained seven days, for full evidence.
+Download those reports, verification metadata and the applied `base.vex.json`
+(when published), retained seven days, to inspect the suppression evidence.
 The **Docker Scout preview** job also displays counts and guarded package logs.
 Only that job requests `checks: write`, posting against the PR head SHA rather
 than the merge SHA used for the build. Read-only fork/Dependabot tokens warn
@@ -61,6 +65,14 @@ if check creation is refused; the job summary and artifacts remain available.
 the published `2.0.0-beta-latest` and whether the runtime base digest changed.
 Both sides now use Scout indexing without attested SBOMs; the published tag is
 resolved to an immutable digest recorded alongside the comparison artifact.
+When both images share the exact runtime base, the comparison applies the same
+verified platform-specific VEX as the PR check. A different or unidentified base
+must not inherit the candidate's assessment: that comparison is explicitly
+labelled **raw audit evidence** and collapsed in the summary. Missing verification
+also permits only a labelled raw comparison, never assessed candidate findings.
+Push-build candidate reports use the same verified VEX filtering. Confirmed
+absence of published runtime VEX is explicitly labelled and leaves findings
+unfiltered.
 Neither Scout report is a merge or publication requirement. See
 [CI/CD Strategy §3.2](CICD_STRATEGY.md#docker-scout-results-on-published-images)
 for why published Scout results often stay the same between betas.

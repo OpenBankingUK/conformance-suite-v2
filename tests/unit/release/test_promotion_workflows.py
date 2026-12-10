@@ -184,6 +184,7 @@ def test_dhi_policy_and_signature_verification_block_every_platform_before_build
     upload = image.split("      - name: Upload PR Scout report\n", 1)[1].split("      - name:", 1)[0]
     assert "if: always() && env.PR_SCOUT_PREVIEW == 'true'" in upload
     assert "/cves-raw.json" in upload and "/cves.json" in upload and "/verification.json" in upload
+    assert "/base.vex.json" in upload
     assert "/comparison.md" in upload and "/comparison.json" in upload
 
 

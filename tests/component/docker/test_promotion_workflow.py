@@ -496,9 +496,16 @@ case "$*" in
     [[ "$*" == *"scout compare oci-dir://scan --to oci-dir://published"* ]] || exit 45
     cp "$RUNNER_TEMP/scout-impact/published/index.json" "$RUNNER_TEMP/compared-index.json"
     [[ "${TEST_SCOUT_FAIL:-}" != compare ]] || exit 42
+    medium=2
+    if [[ "$*" == *"--only-vex-affected --vex-location $RUNNER_TEMP/scout-preview/base.vex.json"* ]]; then
+      [[ -s "$RUNNER_TEMP/scout-preview/base.vex.json" ]] || exit 45
+      medium=0
+    else
+      [[ "$*" == *"--only-vex-affected=false --vex-author ^$"* ]] || exit 45
+    fi
     while (( $# )); do
       if [[ "$1" == --output ]]; then
-        printf '<img alt="No changes" src="https://example.invalid/badge"/>\n' > "$2"
+        printf '<img alt="medium: %s" src="https://example.invalid/badge"/>\nNo changes\n' "$medium" > "$2"
         exit 0
       fi
       shift
@@ -521,7 +528,14 @@ case "$*" in
       exit
     fi
     [[ "${TEST_SCOUT_FAIL:-}" != cves ]] || exit 43
-    printf 'fixture-package 1.0.0\n'
+    [[ "$*" == *"--format markdown"* ]] || exit 45
+    if [[ "$*" == *"--only-vex-affected --vex-location $RUNNER_TEMP/scout-preview/base.vex.json"* ]]; then
+      [[ -s "$RUNNER_TEMP/scout-preview/base.vex.json" ]] || exit 45
+      printf 'Candidate findings: 0\n' > "$output"
+    else
+      [[ "$*" == *"--only-vex-affected=false --vex-author ^$"* ]] || exit 45
+      printf 'Candidate findings: 2\n' > "$output"
+    fi
     ;;
   "logout dhi.io")
     rm -f "$HOME/.docker/config.json"
@@ -687,8 +701,9 @@ def _sarif_report(severities: list[str], package: str = "fixture-package") -> di
         ("", "not found in the published image's provenance"),
     ],
 )
+@pytest.mark.parametrize("pull_request", [True, False])
 def test_scout_report_summarizes_published_base_provenance_and_cleans_state(
-    tmp_path: Path, published_base_digest: str, expected_status: str
+    tmp_path: Path, published_base_digest: str, expected_status: str, pull_request: bool
 ) -> None:
     materials = (
         [{"uri": "pkg:docker/dhi.io/python@3.14", "digest": {"sha256": published_base_digest.removeprefix("sha256:")}}]
@@ -696,20 +711,44 @@ def test_scout_report_summarizes_published_base_provenance_and_cleans_state(
         else []
     )
     env = _scout_environment(tmp_path, {"linux/amd64": {"SLSA": {"materials": materials}}})
+    if pull_request:
+        filtered = tmp_path / "filtered.json"
+        filtered.write_text(json.dumps(_sarif_report([])))
+        raw = tmp_path / "raw.json"
+        raw.write_text(json.dumps(_sarif_report(["Medium", "Medium"])))
+        env.update(PR_SCOUT_PREVIEW="true", TEST_REPORT=str(filtered), TEST_RAW_REPORT=str(raw))
     result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
 
     assert result.returncode == 0, result.stderr
     summary = Path(env["GITHUB_STEP_SUMMARY"]).read_text()
     assert "## Docker Scout impact (linux/amd64)" in summary
     assert f"**Runtime base:** `{env['RUNTIME_BASE']}` is {expected_status}." in summary
-    assert "`No changes`" in summary
-    assert "fixture-package 1.0.0" in summary
+    report = Path(env["RUNNER_TEMP"]) / "scout-preview"
+    if pull_request:
+        assert "primary VEX-filtered findings" in summary
+        assert json.loads((report / "cves.json").read_text()) == _sarif_report([])
+        assert json.loads((report / "cves-raw.json").read_text()) == _sarif_report(["Medium", "Medium"])
+    else:
+        assert "Candidate vulnerabilities (VEX-filtered)" in summary
+        assert "Candidate findings: 0" in summary
     comparison = Path(env["RUNNER_TEMP"]) / "scout-preview/comparison.json"
-    assert json.loads(comparison.read_text()) == {
-        "platform": "linux/amd64",
-        "published_image": "openbanking/conformance-suite-v2@sha256:" + "0" * 63 + "1",
-        "indexing": "Scout indexes both images without attestation manifests",
-    }
+    metadata = json.loads(comparison.read_text())
+    assert metadata["platform"] == "linux/amd64"
+    assert metadata["published_image"] == "openbanking/conformance-suite-v2@sha256:" + "0" * 63 + "1"
+    assert metadata["indexing"] == "Scout indexes both images without attestation manifests"
+    if published_base_digest == "sha256:" + "a" * 64:
+        assert metadata["mode"] == "vex-filtered"
+        assert "same verified, platform-specific VEX" in metadata["assessment"]
+        assert "### VEX-filtered image comparison" in summary
+        assert "`medium: 0`" in summary
+        assert "Raw image comparison" not in summary
+    else:
+        assert metadata["mode"] == "raw"
+        assert "Runtime bases differ or could not be matched" in metadata["assessment"]
+        assert "Raw image comparison (audit only; VEX not applied)" in summary
+        assert "`medium: 2`" in summary
+    assert metadata["assessment"] in summary
+    assert metadata["assessment"] in comparison.with_suffix(".md").read_text()
     assert "No changes" in comparison.with_suffix(".md").read_text()
     copied = json.loads((Path(env["RUNNER_TEMP"]) / "compared-index.json").read_text())
     assert len(copied["manifests"]) == 1
@@ -775,20 +814,70 @@ def test_published_comparison_failure_preserves_completed_pr_reports(tmp_path: P
     assert not (Path(env["RUNNER_TEMP"]) / "scout-impact").exists()
 
 
-def test_missing_verification_report_does_not_skip_optional_published_beta_comparison(tmp_path: Path) -> None:
+@pytest.mark.parametrize("missing", ["verification.json", "base.vex.json"])
+@pytest.mark.parametrize("pull_request", [True, False])
+def test_missing_verification_keeps_only_explicit_raw_comparison(
+    tmp_path: Path, missing: str, pull_request: bool
+) -> None:
     env = _scout_environment(tmp_path, {})
-    env.update(PR_SCOUT_PREVIEW="true")
+    env.update(PR_SCOUT_PREVIEW="true" if pull_request else "false")
     report = Path(env["RUNNER_TEMP"]) / "scout-preview"
-    (report / "verification.json").unlink()
+    (report / missing).unlink()
 
     result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
 
     assert result.returncode == 0, result.stderr
-    assert "DHI verification evidence is unavailable" in result.stdout
+    assert "DHI verification evidence or verified VEX is unavailable" in result.stdout
     assert not (report / "cves.json").exists()
     summary = Path(env["GITHUB_STEP_SUMMARY"]).read_text()
     assert "## Docker Scout impact (linux/amd64)" in summary
-    assert "`No changes`" in summary
+    assert "Raw image comparison (audit only; VEX not applied)" in summary
+    if not pull_request:
+        assert "**Candidate vulnerabilities: unavailable.**" in summary
+    metadata = json.loads((report / "comparison.json").read_text())
+    assert metadata["mode"] == "raw"
+    assert "verification evidence is unavailable" in metadata["assessment"]
+    calls = (Path(env["RUNNER_TEMP"]) / "docker-calls").read_text()
+    assert "scout cves " not in calls
+    assert "--vex-location" not in calls
+
+
+def test_comparison_and_push_findings_report_confirmed_absence_of_vex(tmp_path: Path) -> None:
+    provenance = {
+        "linux/amd64": {
+            "SLSA": {"materials": [{"uri": "pkg:docker/dhi.io/python@3.14", "digest": {"sha256": "a" * 64}}]}
+        }
+    }
+    env = _scout_environment(tmp_path, provenance)
+    report = Path(env["RUNNER_TEMP"]) / "scout-preview"
+    _verification_report(report, "amd64", vex="none")
+    (report / "base.vex.json").unlink()
+
+    result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
+
+    assert result.returncode == 0, result.stderr
+    summary = Path(env["GITHUB_STEP_SUMMARY"]).read_text()
+    assert "Candidate vulnerabilities (no runtime VEX published)" in summary
+    assert "Candidate findings: 2" in summary
+    assert "`medium: 2`" in summary
+    metadata = json.loads((report / "comparison.json").read_text())
+    assert metadata["mode"] == "raw"
+    assert "publishes no VEX" in metadata["assessment"]
+    calls = (Path(env["RUNNER_TEMP"]) / "docker-calls").read_text()
+    assert "--vex-location" not in calls
+
+
+def test_failed_push_findings_are_unavailable_not_zero(tmp_path: Path) -> None:
+    env = _scout_environment(tmp_path, {}, failure="cves")
+
+    result = _run_script(_shell("ci.yml", SCOUT_STEP), env)
+
+    assert result.returncode == 0, result.stderr
+    assert "::warning title=Scout candidate report unavailable::" in result.stdout
+    summary = Path(env["GITHUB_STEP_SUMMARY"]).read_text()
+    assert "**Candidate vulnerabilities: unavailable.**" in summary
+    assert "Candidate findings: 0" not in summary
+    assert "Raw image comparison (audit only; VEX not applied)" in summary
 
 
 def _preview_report(tmp_path: Path, *, api_failure: bool = False) -> tuple[str, str]:
@@ -1277,6 +1366,7 @@ def test_advisory_check_success_and_read_only_token_warning(tmp_path: Path) -> N
     assert payload["conclusion"] == "success"
     assert payload["output"]["title"] == "amd64: 0C 0H 1M 0L 0U | arm64: 0C 0H 1M 0L 0U"
     assert "Docker key; Rekor skipped (fallback)" in summary
+    assert "**Read VEX-filtered first:**" in summary
     assert "::warning title=Scout check not published::" in log
 
 

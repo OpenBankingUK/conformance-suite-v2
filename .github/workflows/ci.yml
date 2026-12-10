@@ -557,34 +557,43 @@ jobs:
             scan_ready=false
           fi
 
-          if [[ "$PR_SCOUT_PREVIEW" == "true" ]]; then
-            if [[ "$scan_ready" != true ]]; then
-              :
-            elif ! jq -e '.status == "verified" and (.vex.status == "verified" or .vex.status == "none")' \
-                "$report/verification.json" >/dev/null; then
-              echo "::warning title=Scout preview unavailable::DHI verification evidence is unavailable."
-            else
-              # Disable all VEX authors for the raw baseline, including any
-              # registry-side assessments discovered by Scout.
-              vex_args=(--vex-author '^$')
-              if [[ "$(jq -r '.vex.status' "$report/verification.json")" == verified ]]; then
+          # Use the same assessment for PR totals, push findings and comparisons.
+          # Raw scans disable all VEX authors, including registry-side assessments.
+          raw_args=(--only-vex-affected=false --vex-author '^$')
+          vex_args=("${raw_args[@]}")
+          vex_status=unavailable
+          if jq -e --arg platform "$PLATFORM" '
+              .status == "verified" and .platform == $platform
+              and (.vex.status == "verified" or .vex.status == "none")
+            ' "$report/verification.json" >/dev/null; then
+            vex_status="$(jq -r '.vex.status' "$report/verification.json")"
+            if [[ "$vex_status" == verified ]]; then
+              if [[ -s "$report/base.vex.json" ]]; then
                 vex_args=(--only-vex-affected --vex-location "$report/base.vex.json")
+              else
+                vex_status=unavailable
               fi
-              for scan in raw filtered; do
-                args=(--only-vex-affected=false --vex-author '^$')
-                output=cves-raw.json
-                if [[ "$scan" == filtered ]]; then
-                  args=("${vex_args[@]}")
-                  output=cves.json
-                fi
-                if docker scout cves oci-dir://scan --platform "$PLATFORM" \
-                    "${args[@]}" --format sarif --output "$work/$output"; then
-                  mv "$work/$output" "$report/$output"
-                else
-                  echo "::warning::Docker Scout could not produce the $scan report for $PLATFORM."
-                fi
-              done
             fi
+          fi
+          if [[ "$vex_status" == unavailable ]]; then
+            echo "::warning title=Scout preview unavailable::DHI verification evidence or verified VEX is unavailable; assessed candidate findings will not be reported."
+          fi
+
+          if [[ "$PR_SCOUT_PREVIEW" == "true" && "$scan_ready" == true && "$vex_status" != unavailable ]]; then
+            for scan in raw filtered; do
+              args=("${raw_args[@]}")
+              output=cves-raw.json
+              if [[ "$scan" == filtered ]]; then
+                args=("${vex_args[@]}")
+                output=cves.json
+              fi
+              if docker scout cves oci-dir://scan --platform "$PLATFORM" \
+                  "${args[@]}" --format sarif --output "$work/$output"; then
+                mv "$work/$output" "$report/$output"
+              else
+                echo "::warning::Docker Scout could not produce the $scan report for $PLATFORM."
+              fi
+            done
           fi
           if [[ "$COMPARE_BETA" != "true" || "$scan_ready" != true ]]; then
             exit 0
@@ -651,41 +660,85 @@ jobs:
             base_status="**changed** from the published \`${published_base_digest}\`"
           fi
 
+          comparison_args=("${raw_args[@]}")
+          comparison_mode=raw
+          comparison_note="Runtime bases differ or could not be matched; the candidate's VEX is not applied to the published image."
+          if [[ "$vex_status" == unavailable ]]; then
+            comparison_note="Candidate verification evidence is unavailable; no VEX assessment is applied."
+          elif [[ "$published_base_digest" == "$base_digest" ]]; then
+            if [[ "$vex_status" == verified ]]; then
+              comparison_args=("${vex_args[@]}")
+              comparison_mode=vex-filtered
+              comparison_note="Both images share the exact runtime base and use its same verified, platform-specific VEX."
+            else
+              comparison_note="The shared runtime base publishes no VEX; both images are scanned without VEX filtering."
+            fi
+          fi
           docker scout compare oci-dir://scan --to oci-dir://published \
-            --platform "$PLATFORM" --ignore-unchanged --format markdown --output "$work/compare.md"
+            --platform "$PLATFORM" "${comparison_args[@]}" \
+            --ignore-unchanged --format markdown --output "$work/compare.md"
           mkdir -p "$report"
-          cp "$work/compare.md" "$report/comparison.md"
+          {
+            echo "# Docker Scout comparison (${comparison_mode})"
+            echo
+            echo "$comparison_note"
+            echo
+            cat "$work/compare.md"
+          } > "$report/comparison.md"
           jq -n --arg platform "$PLATFORM" --arg image "$immutable_image" \
-            '{platform:$platform, published_image:$image, indexing:"Scout indexes both images without attestation manifests"}' \
+            --arg mode "$comparison_mode" --arg note "$comparison_note" \
+            '{platform:$platform, published_image:$image, indexing:"Scout indexes both images without attestation manifests",
+              mode:$mode, assessment:$note}' \
             > "$report/comparison.json"
-          if [[ "$PR_SCOUT_PREVIEW" != "true" ]]; then
-            docker scout cves oci-dir://scan --platform "$PLATFORM" \
-              --format only-packages --only-vuln-packages > "$work/cves.txt"
+          candidate_report=false
+          if [[ "$PR_SCOUT_PREVIEW" != "true" && "$vex_status" != unavailable ]]; then
+            if docker scout cves oci-dir://scan --platform "$PLATFORM" "${vex_args[@]}" \
+                --format markdown --output "$work/cves.md"; then
+              candidate_report=true
+            else
+              echo "::warning title=Scout candidate report unavailable::Could not produce assessed findings for $PLATFORM."
+            fi
           fi
 
           {
             echo "## Docker Scout impact (${PLATFORM})"
             echo
-            echo "Informational only. Compares this candidate with the published manifest \`${immutable_image}\`. Docker Scout indexes both images from scan-only OCI layouts without BuildKit attestation manifests or SBOMs. Builder-stage, tooling, CI and dev-dependency changes do not ship, so they cannot change these results."
+            echo "Advisory only, not a merge or publication gate. Compares this candidate with the published manifest \`${immutable_image}\`. Docker Scout indexes both images from scan-only OCI layouts without BuildKit attestation manifests or SBOMs."
             echo
             echo "**Runtime base:** \`${RUNTIME_BASE}\` is ${base_status}. Base equality alone does not determine the candidate's vulnerability findings."
+            echo
+            if [[ "$PR_SCOUT_PREVIEW" == "true" ]]; then
+              echo "Read **Docker Scout vulnerabilities** in **Docker Scout preview** for the primary VEX-filtered findings on both platforms. Raw and suppressed counts are audit evidence, not additional remaining vulnerabilities."
+            elif [[ "$candidate_report" == true ]]; then
+              if [[ "$vex_status" == verified ]]; then
+                echo "### Candidate vulnerabilities (VEX-filtered)"
+              else
+                echo "### Candidate vulnerabilities (no runtime VEX published)"
+              fi
+              echo
+              sed -E 's#<img alt="([^"]*)" src="[^"]*"/>#`\1`#g' "$work/cves.md"
+            else
+              echo "**Candidate vulnerabilities: unavailable.** See the warnings above; missing evidence is not zero findings."
+            fi
+            echo
+            if [[ "$comparison_mode" == vex-filtered ]]; then
+              echo "### VEX-filtered image comparison"
+            else
+              echo "<details><summary>Raw image comparison (audit only; VEX not applied)</summary>"
+            fi
+            echo
+            echo "$comparison_note"
             echo
             # Render Scout's severity badges as text instead of third-party
             # images; the backticks are literal Markdown, not substitutions.
             # shellcheck disable=SC2016
             sed -E 's#<img alt="([^"]*)" src="[^"]*"/>#`\1`#g' "$work/compare.md"
             echo
-            if [[ "$PR_SCOUT_PREVIEW" == "true" ]]; then
-              echo "See **Docker Scout preview** for absolute findings and package details on both platforms."
-            else
-              echo "<details><summary>Vulnerable packages in this candidate</summary>"
-              echo
-              echo '```text'
-              cat "$work/cves.txt"
-              echo '```'
-              echo
+            if [[ "$comparison_mode" == raw ]]; then
               echo "</details>"
             fi
+            echo
+            echo "Zero VEX-filtered findings means no known findings remain after the verified assessment, not proof that the application has no vulnerabilities."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Log out of dhi.io before running repository scripts
@@ -706,6 +759,7 @@ jobs:
             ${{ runner.temp }}/scout-preview/cves.json
             ${{ runner.temp }}/scout-preview/cves-raw.json
             ${{ runner.temp }}/scout-preview/verification.json
+            ${{ runner.temp }}/scout-preview/base.vex.json
             ${{ runner.temp }}/scout-preview/no-credentials
             ${{ runner.temp }}/scout-preview/comparison.md
             ${{ runner.temp }}/scout-preview/comparison.json
@@ -827,6 +881,7 @@ jobs:
               "## Docker Scout vulnerabilities", "",
               f'PR head `{sha}`; images built from PR merge commit `{os.environ["GITHUB_SHA"]}`.',
               "Advisory only, not a merge or publication gate. Counts are package/advisory pairs from Docker Scout's own indexing of the PR image; the scan-only OCI layout excludes BuildKit's attestation manifests and SBOM.", "",
+              "**Read VEX-filtered first:** these are the remaining findings after the verified runtime-base assessment. Raw and suppressed counts are audit evidence. Zero remaining findings is not proof that the application has no vulnerabilities.", "",
               "| Platform | Report | Critical | High | Medium | Low | Unspecified |",
               "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
           ]
