@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Browser test-plan imports now open for review when an inline credential is
+  blank or too large. Valid fields remain editable, and launch stays blocked
+  until the credential is corrected or the optional field is removed.
+
 ## [2.0.0-beta.31] - 2026-12-02
 
 ### Added
