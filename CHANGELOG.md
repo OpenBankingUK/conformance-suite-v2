@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0-beta.32] - 2026-12-16
+
+### Changed
+
+- Refresh the Python 3.15 Alpine 3.23 Docker Hardened Images used for the
+  builder and runtime. Update the locked versions of Django to 6.1.4 and
+  cryptography to 51.0.1.
+- Update development and CI tooling to django-stubs 6.1.3, pytest-xdist 3.9.0,
+  Ruff 0.17.7, setup-uv 10.4.2 and sbom-action 0.24.4.
+
 ### Fixed
 
 - Align Docker Scout's CI impact comparison and push reports with the PR check's
@@ -1042,7 +1052,8 @@ and preview/beta/GA promotion pipeline, as detailed below.
 - Existing masking continues to cover credentials, tokens, request objects, client assertions, detached JWS values, authorization codes, and sensitive headers across result JSON, NDJSON logs, API log snapshots, and browser downloads.
 - Internal manifest execution remains available only as implementation plumbing for compiled catalogue execution and certification validation; it is no longer exposed as a participant-facing run contract.
 
-[Unreleased]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.31...HEAD
+[Unreleased]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.32...HEAD
+[2.0.0-beta.32]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.31...v2.0.0-beta.32
 [2.0.0-beta.31]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.30...v2.0.0-beta.31
 [2.0.0-beta.30]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.29...v2.0.0-beta.30
 [2.0.0-beta.29]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.28...v2.0.0-beta.29
