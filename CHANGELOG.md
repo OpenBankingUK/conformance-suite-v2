@@ -9,7 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.0.0-beta.32] - 2026-12-10
+## [2.0.0-beta.32] - 2026-12-16
+
+### Changed
+
+- Refresh the Python 3.15 Alpine 3.23 Docker Hardened Images used for the
+  builder and runtime. Update the locked versions of Django to 6.1.4 and
+  cryptography to 51.0.1.
+- Update development and CI tooling to django-stubs 6.1.3, pytest-xdist 3.9.0,
+  Ruff 0.17.7, setup-uv 10.4.2 and sbom-action 0.24.4.
 
 ### Fixed
 
