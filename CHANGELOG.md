@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0-beta.33] - 2026-12-18
+
+### Changed
+
+- Refresh the Python 3.15 Alpine 3.23 Docker Hardened Images used for the
+  builder and runtime. Python remains 3.15.3 and there are no application
+  changes since 2.0.0-beta.32.
+- Republish the image so that Docker Hub applies the runtime base image's
+  vulnerability exceptions (VEX): CVEs that the base marks as not affected no
+  longer count against this image. Docker Hub applies these only to images
+  pushed after its December 2026 fix, so 2.0.0-beta.32 and earlier tags keep
+  their previous counts.
+
 ## [2.0.0-beta.32] - 2026-12-16
 
 ### Changed
@@ -1052,7 +1065,8 @@ and preview/beta/GA promotion pipeline, as detailed below.
 - Existing masking continues to cover credentials, tokens, request objects, client assertions, detached JWS values, authorization codes, and sensitive headers across result JSON, NDJSON logs, API log snapshots, and browser downloads.
 - Internal manifest execution remains available only as implementation plumbing for compiled catalogue execution and certification validation; it is no longer exposed as a participant-facing run contract.
 
-[Unreleased]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.32...HEAD
+[Unreleased]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.33...HEAD
+[2.0.0-beta.33]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.32...v2.0.0-beta.33
 [2.0.0-beta.32]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.31...v2.0.0-beta.32
 [2.0.0-beta.31]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.30...v2.0.0-beta.31
 [2.0.0-beta.30]: https://github.com/OpenBankingUK/conformance-suite-v2/compare/v2.0.0-beta.29...v2.0.0-beta.30
