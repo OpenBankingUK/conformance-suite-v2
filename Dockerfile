@@ -7,7 +7,7 @@
 # organisation-owned credential. Both stages pin multi-architecture index
 # digests for reproducibility on amd64 and arm64; base updates require a
 # reviewed digest bump and scanner policy reassessment.
-FROM dhi.io/python:3.15-alpine3.23-dev@sha256:14e1d995124d10b759850b3e012ae896138e7b63fbce4dac487563ace3774d75 AS builder
+FROM dhi.io/python:3.15-alpine3.23-dev@sha256:aebd78fc460c0f0ac159627056c16ec746a21f56690334aad857b4cd45ee3f3c AS builder
 
 # Install uv for fast, reproducible dependency resolution
 COPY --from=docker.io/astral/uv:0.13.8@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /usr/local/bin/uv
